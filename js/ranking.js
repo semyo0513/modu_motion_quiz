@@ -31,13 +31,15 @@ const RankingManager = {
     // 모달 표시
     resultModal.classList.remove("hidden");
 
-    // 랭킹 목록 불러와 렌더링
-    await this.renderLeaderboard();
-
     // 등록 버튼 이벤트
     const submitBtn = document.getElementById("submit-ranking-btn");
     const nameInput = document.getElementById("player-name-input");
     
+    // 지난 판에서 잠긴 버튼과 이름을 되돌린다
+    submitBtn.disabled = false;
+    submitBtn.textContent = "기록 저장";
+    nameInput.value = "";
+
     // 이전 이벤트 제거 후 재등록
     submitBtn.onclick = async () => {
       const name = nameInput.value.trim() || "익명 학생";
@@ -61,6 +63,9 @@ const RankingManager = {
       resultModal.classList.add("hidden");
       if (onRestart) onRestart();
     };
+
+    // 버튼을 모두 연결한 뒤에 순위를 불러온다(시트 응답이 늦어도 버튼은 바로 눌린다)
+    await this.renderLeaderboard();
   },
 
   /**

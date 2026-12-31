@@ -1,0 +1,288 @@
+@charset "UTF-8";
+
+/* 게임 화면(index.html) 전용. 관리자 화면에는 불러오지 않는다.
+   칠판에 문제가 적히고, 칠판 아래에서 원고지 길이 뻗어 나온다. */
+.game-body {
+  --board: #1f4d40;
+  --board-deep: #163a30;
+  --chalk: #f4f7f2;
+  --chalk-dim: #b9d0c5;
+  --wood: #8a5a2b;
+  --pencil: #ffc928;
+  --red-pen: #e02b20;
+  --ink: #23302b;
+  --font-chalk: 'Jua', var(--font-sans);
+  background: var(--board-deep);
+  color: var(--chalk);
+}
+
+/* ---------- 게임 틀 ---------- */
+.game {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  background: var(--board);
+  overflow: hidden;
+}
+
+.hud {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 8px clamp(12px, 2.5vw, 32px);
+  background: var(--board-deep);
+  font-size: clamp(0.95rem, 1.6vw, 1.3rem);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.hud-group { display: flex; align-items: center; gap: 14px; }
+.hud-group:last-child { justify-content: flex-end; }
+.hud-combo { color: var(--pencil); }
+.hud-people { font-weight: 500; }
+.hud-timer.hidden { display: block !important; visibility: hidden; } /* 자리는 남겨 점수가 가운데로 밀리지 않게 */
+.hud-timer strong { font-size: 1.5em; color: var(--pencil); }
+.hud-timer.is-urgent strong { color: #ff9b8f; }
+.hud-sound {
+  width: 44px; height: 44px;
+  border: 0; border-radius: 8px;
+  background: transparent;
+  font-size: 1.25rem;
+  cursor: pointer;
+}
+
+/* ---------- 칠판 ---------- */
+.board {
+  padding: clamp(10px, 2vh, 24px) clamp(12px, 2.5vw, 32px) clamp(12px, 2vh, 22px);
+  border-bottom: 12px solid var(--wood);
+  text-align: center;
+}
+.board-category { color: var(--pencil); font-weight: 700; font-size: clamp(0.9rem, 1.3vw, 1.1rem); }
+.board-question {
+  margin: 4px auto clamp(10px, 1.8vh, 20px);
+  max-width: 30em;
+  font-family: var(--font-chalk);
+  font-weight: 400;
+  font-size: clamp(1.4rem, 3.4vw, 3rem);
+  line-height: 1.3;
+  word-break: keep-all;
+  text-wrap: balance;
+}
+.options {
+  display: grid;
+  grid-template-columns: repeat(var(--lanes), minmax(0, 1fr));
+  gap: clamp(6px, 1.2vw, 18px);
+  max-width: 1500px;
+  margin: 0 auto;
+}
+.option {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 60px;
+  padding: 10px 14px;
+  border: 4px solid transparent;
+  border-radius: 10px;
+  background: var(--lane);
+  color: #fff;
+  font: 700 clamp(1.05rem, 2.2vw, 1.9rem)/1.25 var(--font-sans);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: transform 0.15s;
+}
+.options.is-four .option { font-size: clamp(0.9rem, 1.6vw, 1.4rem); }
+.option-num {
+  flex: none;
+  width: 1.7em; height: 1.7em;
+  display: grid; place-items: center;
+  border-radius: 50%;
+  background: #fff;
+  color: var(--ink);
+}
+.option-count { flex: none; }
+.option-count:empty { display: none; }
+.option.is-picked { border-color: var(--pencil); transform: translateY(4px); }
+.option.is-answer { border-color: #fff; }
+.option.is-answer .option-num { background: var(--pencil); }
+.option.is-answer .option-num::after { content: none; }
+.option.is-wrong { opacity: 0.55; text-decoration: line-through; }
+.option:focus-visible, .hud-sound:focus-visible, .skip-btn:focus-visible { outline: 3px solid var(--pencil); outline-offset: 2px; }
+
+/* ---------- 길과 카메라 ---------- */
+.stage { position: relative; min-height: 0; }
+#scene { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
+
+.cam {
+  position: absolute;
+  right: 12px; bottom: 12px;
+  width: clamp(112px, 19vw, 300px);
+  aspect-ratio: 4 / 3;
+  border: 4px solid #fff;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--ink);
+}
+.cam video, .cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cam video { object-fit: cover; transform: scaleX(-1); }
+
+/* 단체 모드는 학생들이 자기 얼굴 위 표시를 봐야 하므로 카메라를 크게 놓는다 */
+.is-group .stage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.is-group #scene { position: relative; }
+.is-group .cam { position: relative; right: auto; bottom: auto; width: 100%; height: 100%; aspect-ratio: auto; border-radius: 0; border-width: 0 0 0 6px; }
+
+.is-group .cam video { object-fit: contain; }
+
+/* 얼굴 꾸미기: 카메라가 화면을 채운다 */
+.is-deco .stage { display: block; }
+.is-deco #scene { visibility: hidden; position: absolute; }
+.is-deco .cam { position: absolute; inset: 0; width: 100%; height: 100%; aspect-ratio: auto; border: 0; border-radius: 0; }
+.is-deco .cam video { object-fit: contain; }
+.is-deco .options { display: none; }
+.is-deco .hud-people, .is-deco #score-box { visibility: hidden; }
+.is-deco .stage .stage-foot { left: 50%; bottom: 92px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 24px); }
+.deco-bar {
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  display: flex; align-items: center; justify-content: center; gap: 14px;
+  padding: 12px;
+  background: rgba(22, 58, 48, 0.88);
+}
+.look-list { display: flex; gap: 6px; overflow-x: auto; min-width: 0; padding: 3px; }
+.look {
+  flex: none;
+  min-height: 48px;
+  padding: 8px 14px;
+  border: 3px solid transparent;
+  border-radius: 10px;
+  background: var(--board);
+  color: #fff;
+  font: 700 1rem var(--font-sans);
+  cursor: pointer;
+}
+.look.is-on { border-color: var(--pencil); color: var(--pencil); }
+.deco-done {
+  flex: none;
+  min-height: 52px;
+  padding: 8px 22px;
+  border: 0;
+  border-radius: 10px;
+  /* 입을 벌리고 있는 동안 왼쪽부터 차오른다 */
+  background: linear-gradient(90deg, #ff8a5c var(--fill, 0%), var(--pencil) var(--fill, 0%));
+  color: var(--ink);
+  font: 800 1.1rem var(--font-sans);
+  cursor: pointer;
+}
+.look:focus-visible, .deco-done:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+
+.stage-foot {
+  position: absolute;
+  left: 12px; bottom: 12px;
+  max-width: calc(100% - clamp(112px, 19vw, 300px) - 44px);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+}
+.is-group .stage-foot { max-width: calc(50% - 24px); }
+.hint {
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: #fff;
+  font-size: clamp(0.95rem, 1.5vw, 1.25rem);
+  font-weight: 600;
+  word-break: keep-all;
+}
+.skip-btn {
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 2px solid var(--ink);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: 700 1rem var(--font-sans);
+  cursor: pointer;
+}
+
+.verdict {
+  position: absolute;
+  left: 50%; top: 10px;
+  transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 24px);
+  padding: 12px 28px;
+  border-radius: 12px;
+  background: #fff;
+  color: var(--ink);
+  text-align: center;
+  word-break: keep-all;
+  z-index: 2;
+}
+.verdict-main { font-family: var(--font-chalk); font-size: clamp(1.6rem, 3.6vw, 3rem); line-height: 1.2; }
+.verdict-sub { font-size: clamp(1.05rem, 2vw, 1.7rem); font-weight: 700; }
+.verdict-sub:empty { display: none; }
+.verdict.is-ok .verdict-main { color: #12704f; }
+.verdict.is-no .verdict-main { color: var(--red-pen); }
+
+/* ---------- 시작·준비·결과 화면 ---------- */
+.game-body .modal-backdrop { background: var(--board-deep); overflow-y: auto; backdrop-filter: none; }
+.game-body .start-card, .game-body .result-card {
+  margin: auto;
+  padding: clamp(20px, 4vh, 40px);
+  background: var(--board);
+  border: 10px solid var(--wood);
+  border-radius: 12px;
+  box-shadow: none;
+}
+.game-body .start-title {
+  background: none;
+  -webkit-text-fill-color: currentColor;
+  font-family: var(--font-chalk);
+  font-weight: 400;
+  word-break: keep-all;
+}
+.game-body .start-desc { color: var(--chalk); margin-bottom: 20px; word-break: keep-all; }
+.game-body .mode-toggle-btn { background: var(--board-deep); border-color: transparent; padding: 16px 10px; }
+.game-body .mode-toggle-btn:hover { transform: none; border-color: var(--chalk-dim); }
+.game-body .mode-toggle-btn.active { background: var(--board-deep); border-color: var(--pencil); box-shadow: none; }
+.game-body .mode-btn-title { font-size: 1.2rem; }
+.game-body .mode-btn-desc { font-size: 0.9rem; color: var(--chalk-dim); word-break: keep-all; }
+.game-body .camera-select-box { margin: 16px 0; }
+.game-body .camera-select-label { color: var(--chalk-dim); }
+.game-body .form-control { background: var(--board-deep); border-color: var(--chalk-dim); }
+.rules { margin: 0 0 20px; padding-left: 1.2em; text-align: left; line-height: 1.8; word-break: keep-all; }
+.game-body .btn-primary { background: var(--pencil); color: var(--ink); border-radius: 10px; box-shadow: none; }
+.game-body .btn-primary:hover { transform: none; box-shadow: none; background: #ffd75c; }
+.game-body .btn-primary:disabled { opacity: 0.6; cursor: default; }
+.admin-link { display: inline-block; margin-top: 14px; padding: 10px; color: var(--chalk); }
+.privacy, .copyright { margin-top: 8px; font-size: 0.85rem; color: var(--chalk-dim); word-break: keep-all; }
+.loading-card { max-width: 400px; }
+.loading-card h3 { font: 400 1.6rem var(--font-chalk); margin-bottom: 8px; }
+
+.game-body .result-score-box { background: var(--board-deep); border-radius: 10px; }
+.game-body .final-score-text { color: var(--pencil); font-variant-numeric: tabular-nums; }
+.game-body .stat-title { color: var(--chalk-dim); font-size: 0.85rem; word-break: keep-all; }
+.retry-line { margin-top: 14px; font-weight: 700; color: var(--pencil); }
+.rank-form { display: flex; gap: 8px; }
+.rank-form .btn-primary { width: auto; flex: none; padding: 10px 18px; font-size: 1rem; }
+.leaderboard-container h4 { margin-bottom: 10px; }
+.result-actions { display: grid; gap: 4px; }
+
+@media (max-width: 640px) {
+  .deco-bar { flex-direction: column; gap: 8px; }
+  .is-deco .stage .stage-foot { bottom: 150px; }
+  .look-list { max-width: 100%; }
+  .deco-done { width: 100%; }
+  .hud { gap: 8px; }
+  .hud-group { gap: 8px; }
+  .options.is-four .option { flex-direction: column; gap: 4px; padding: 8px 4px; justify-content: flex-start; }
+  .is-group .stage { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+  .is-group .cam { border-width: 6px 0 0; }
+  .is-group .stage-foot { bottom: calc(50% + 10px); max-width: calc(100% - 24px); }
+  .is-group .hud-people { font-size: 0.85rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .option { transition: none; }
+}

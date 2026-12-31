@@ -1,741 +1,755 @@
 /**
- * 게임 메인 엔진 모듈 (main.js)
- * 1회 프리로드, 문제 순차 진행, 타이머, 모션 피드백, 
- * 개인 모드(중앙 도전자 집중) 및 단체 모드(다인원 동시 투표 & 정오답자 수 집계) 총괄
+ * 게임 진행 모듈 (main.js)
+ *
+ * 시작하면 먼저 얼굴을 꾸미고(DECO), 좌우로 기울여 본 뒤(PRACTICE) 문제를 푼다.
+ *
+ * 한 문제의 흐름
+ *   READ   문제 읽기. 문은 멀리 서 있고 시간은 줄지 않는다. 미리 길을 골라도 된다.
+ *   RUN    달리기. 문에 닿을 때까지 언제든 답을 바꿀 수 있다. 답을 정하고 가만히 있으면 빨라진다.
+ *   RESULT 문에 닿은 순간의 길로 판정한다.
+ *   EXIT   문을 지나 다음 문제로 이어 달린다.
+ * 본 문제가 끝나면 틀린 문제만 한 번 더 푼다.
  */
 
+const GAME_CONFIG = {
+  DEFAULT_TIME_LIMIT: 15,   // 시트에 TIME_LIMIT_PER_Q가 없을 때 달리는 시간(초)
+  READ_MIN_SEC: 2,          // 문제 읽는 시간 = 글자 수에 비례, 아래 범위 안에서
+  READ_MAX_SEC: 6,
+  READ_SEC_PER_CHAR: 0.07,
+  RUN_SPEED: 4,             // 달리는 속도(칸/초)
+  SIDE_SPEED: 1.6,          // 좌우 이동 최고 속도
+  SETTLE_SEC: 1.2,          // 답을 바꾸지 않고 이만큼 지나면 빨리 달린다
+  BOOST: 2.5,               // 빨리 달릴 때의 배수
+  CORRECT_SEC: 1.8,         // 결과를 보여 주는 시간
+  WRONG_SEC: 3,
+  GROUP_RESULT_SEC: 3.5,
+  RETRY_SCORE: 50,          // 재도전 정답 점수
+  NO_FACE_PAUSE_SEC: 1.2,   // 얼굴이 이만큼 안 보이면 달리기를 멈추고 기다린다
+  MOUTH_HOLD_SEC: 1.2,      // 꾸미기: 입을 이만큼 벌리고 있으면 시작
+  MOUTH_GROUP_RATIO: 0.6,   // 단체 꾸미기: 이 비율 이상이 함께 벌려야 시작
+  GROUP_PRACTICE_SEC: 8,    // 단체 연습 한 동작의 최대 시간
+  MODEL_WAIT_MS: 30000      // AI 모델을 기다리는 최대 시간. 넘으면 방향키·터치로 시작한다
+};
+
 document.addEventListener("DOMContentLoaded", () => {
-  // DOM 요소
-  const startScreen = document.getElementById("start-screen");
-  const gameScreen = document.getElementById("game-screen");
-  const loadingOverlay = document.getElementById("loading-overlay");
-  const loadingStatusText = document.getElementById("loading-status-text");
+  const $ = (id) => document.getElementById(id);
 
-  const startBtn = document.getElementById("start-game-btn");
-  const currentQNumEl = document.getElementById("current-q-num");
-  const totalQNumEl = document.getElementById("total-q-num");
-  const scoreValEl = document.getElementById("current-score-val");
-  const comboValEl = document.getElementById("current-combo-val");
-  const comboBadgeEl = document.getElementById("combo-badge");
-  const gameModeBadgeEl = document.getElementById("game-mode-badge");
+  const detector = new MotionDetector({ videoElement: $("webcam-video"), canvasElement: $("webcam-canvas") });
+  const scene = new RunnerScene($("scene"));
 
-  const questionCard = document.getElementById("question-card");
-  const questionCategoryEl = document.getElementById("question-category");
-  const questionTextEl = document.getElementById("question-text");
-  const optionsContainer = document.getElementById("options-container");
+  // 시작 버튼을 누르기 전에 AI 모델을 미리 받아 기다리는 시간을 줄인다.
+  detector.preload().catch((err) => console.warn("AI 모델 미리 받기 실패(시작할 때 다시 시도):", err));
 
-  const timerTextEl = document.getElementById("timer-text");
-  const timerCircleEl = document.getElementById("timer-circle-progress");
-  const motionGuideText = document.getElementById("motion-guide-text");
+  /* ---------- 상태 ---------- */
+  let playMode = "INDIVIDUAL";
+  let deviceId = "";
+  let timeLimit = GAME_CONFIG.DEFAULT_TIME_LIMIT;
 
-  const videoEl = document.getElementById("webcam-video");
-  const canvasEl = document.getElementById("webcam-canvas");
-  const feedbackOverlay = document.getElementById("feedback-overlay");
-  const feedbackText = document.getElementById("feedback-text");
+  let phase = "IDLE";
+  let phaseTime = 0;     // 현재 단계에서 지난 시간(초)
+  let queue = [];        // 풀 문제들
+  let index = 0;
+  let item = null;       // 지금 문제 { source, labels, answer(0부터) }
+  let isRetry = false;
+  let wrongSources = [];
 
-  // 모드 선택 버튼 및 카메라 선택 요소
-  const modeIndividualBtn = document.getElementById("mode-individual-btn");
-  const modeGroupBtn = document.getElementById("mode-group-btn");
-  const cameraSelect = document.getElementById("camera-select");
+  let readSec = 0;
+  let remaining = 0;     // 문까지 남은 시간(초)
+  let resultSec = 0;
+  let settled = 0;       // 답을 바꾸지 않은 시간
+  let pickedAt = 0;      // 답을 고른 순간의 남은 시간(속도 보너스)
+  let targetLane = null; // 키보드·터치로 고른 길
+  let manual = false;    // 키보드·터치로 하는 중이면 얼굴이 없어도 멈추지 않는다
+  let noFace = 0;
+  let practiceStep = 0;
+  let practiceHold = 0;
+  let calibrated = false; // 바른 자세를 쟀는가
+  let mouthHold = 0;      // 입을 벌리고 있는 시간
+  let shownLook = 0;
 
-  // 단체 모드 전용 UI 요소
-  const groupHudStats = document.getElementById("group-hud-stats");
-  const individualScoreDisplay = document.getElementById("individual-score-display");
-  const detectedStudentsCountEl = document.getElementById("detected-students-count");
+  let stats = null;      // 점수 기록
+  let votes = { left: 0, right: 0, waiting: 0, total: 0 };
 
-  const groupVotePanel = document.getElementById("group-vote-panel");
-  const groupOpt1CountEl = document.getElementById("group-opt1-count");
-  const groupOpt2CountEl = document.getElementById("group-opt2-count");
-  const groupNeutralCountEl = document.getElementById("group-neutral-count");
-  const voteBar1 = document.getElementById("vote-bar-1");
-  const voteBar2 = document.getElementById("vote-bar-2");
+  /* ---------- 시작 화면 ---------- */
+  refreshCameraList();
 
-  const groupResultOverlay = document.getElementById("group-result-overlay");
-  const groupResultTitle = document.getElementById("group-result-title");
-  const groupCorrectCountEl = document.getElementById("group-correct-count");
-  const groupWrongCountEl = document.getElementById("group-wrong-count");
-  const groupCorrectRateEl = document.getElementById("group-correct-rate");
-  const groupResultDesc = document.getElementById("group-result-desc");
-
-  // 결과 화면 요소
-  const resultMainTitle = document.getElementById("result-main-title");
-  const finalScoreLabel = document.getElementById("final-score-label");
-  const finalScoreVal = document.getElementById("final-score-val");
-  const statTitle1 = document.getElementById("stat-title-1");
-  const statTitle2 = document.getElementById("stat-title-2");
-  const statTitle3 = document.getElementById("stat-title-3");
-  const correctStatEl = document.getElementById("correct-stat");
-  const maxComboStatEl = document.getElementById("max-combo-stat");
-  const accuracyStatEl = document.getElementById("accuracy-stat");
-  const individualRankingSection = document.getElementById("individual-ranking-section");
-
-  // 게임 상태 변수
-  let playMode = "INDIVIDUAL"; // "INDIVIDUAL" | "GROUP"
-  let selectedDeviceId = "";
-  let gameSettings = {};
-  let questions = [];
-  let currentIndex = 0;
-  let currentQuestion = null;
-
-  // 개인 모드 기록
-  let currentScore = 0;
-  let currentCombo = 0;
-  let maxCombo = 0;
-  let correctCount = 0;
-
-  // 단체 모드 기록
-  let lastGroupVoteData = { option1Count: 0, option2Count: 0, neutralCount: 0, totalCount: 0, faces: [] };
-  let groupStatsHistory = []; // 각 문제별 { questionIndex, correctCount, wrongCount, rate, totalDetected }
-  let maxDetectedInGroup = 0;
-
-  let timerInterval = null;
-  let timeLeft = 15;
-  let timeLimit = 15;
-  let isAnswerLocked = false;
-  let currentChosenOption = null; // 현재 문제에서 선택된 답 번호 (1, 2, 3, 4)
-  let chosenTimeLeft = 0; // 답을 선택한 시점의 남은 시간 (속도 보너스 계산용)
-
-  // 모션 디텍터 인스턴스
-  let motionDetector = null;
-
-  // 카메라 목록 채우기
-  initCameraSelect();
-
-  // 모드 선택 이벤트
-  modeIndividualBtn.addEventListener("click", () => {
-    playMode = "INDIVIDUAL";
-    modeIndividualBtn.classList.add("active");
-    modeGroupBtn.classList.remove("active");
+  function selectMode(mode) {
+    playMode = mode;
+    $("mode-individual-btn").classList.toggle("active", mode === "INDIVIDUAL");
+    $("mode-group-btn").classList.toggle("active", mode === "GROUP");
+    $("mode-individual-btn").setAttribute("aria-pressed", mode === "INDIVIDUAL");
+    $("mode-group-btn").setAttribute("aria-pressed", mode === "GROUP");
+  }
+  $("mode-individual-btn").addEventListener("click", () => selectMode("INDIVIDUAL"));
+  $("mode-group-btn").addEventListener("click", () => selectMode("GROUP"));
+  $("camera-select").addEventListener("change", (e) => (deviceId = e.target.value));
+  $("start-game-btn").addEventListener("click", startGame);
+  $("skip-practice-btn").addEventListener("click", startQuestions);
+  $("deco-done-btn").addEventListener("click", finishDecorate);
+  $("look-list").replaceChildren(...FACE_FILTERS.map((filter, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "look";
+    btn.textContent = filter.name;
+    btn.addEventListener("click", () => detector.setLook(i));
+    return btn;
+  }));
+  $("home-btn").addEventListener("click", () => {
+    $("result-screen").classList.add("hidden");
+    $("start-screen").classList.remove("hidden");
+  });
+  $("sound-btn").addEventListener("click", () => {
+    AudioPlayer.enabled = !AudioPlayer.enabled;
+    $("sound-btn").textContent = AudioPlayer.enabled ? "🔊" : "🔇";
+    $("sound-btn").setAttribute("aria-label", AudioPlayer.enabled ? "소리 끄기" : "소리 켜기");
   });
 
-  modeGroupBtn.addEventListener("click", () => {
-    playMode = "GROUP";
-    modeGroupBtn.classList.add("active");
-    modeIndividualBtn.classList.remove("active");
-  });
-
-  cameraSelect.addEventListener("change", (e) => {
-    selectedDeviceId = e.target.value;
-    if (motionDetector && motionDetector.isRunning) {
-      motionDetector.switchCamera(selectedDeviceId);
-    }
-  });
-
-  // 1. 게임 시작 버튼 클릭
-  startBtn.addEventListener("click", async () => {
-    await initAndStartGame();
-  });
-
-  // 키보드 조작
-  window.addEventListener("keydown", (e) => {
-    if (isAnswerLocked || !gameScreen || gameScreen.classList.contains("hidden")) return;
-    
-    if (playMode === "INDIVIDUAL") {
-      if (e.key === "ArrowLeft" || e.key === "1") {
-        handleOptionSelected(1);
-      } else if (e.key === "ArrowRight" || e.key === "2") {
-        handleOptionSelected(2);
-      } else if (e.key === "3") {
-        handleOptionSelected(3);
-      } else if (e.key === "4") {
-        handleOptionSelected(4);
-      }
-    } else {
-      // 단체 모드: 스페이스바 또는 Enter 누르면 타이머 기다리지 않고 즉시 투표 마감
-      if (e.key === " " || e.key === "Enter") {
-        handleGroupQuestionEnd();
-      }
-    }
-  });
-
-  /**
-   * 카메라 장치 목록 로드 (전자칠판 내장/외장 카메라 목록)
-   */
-  async function initCameraSelect() {
+  async function refreshCameraList() {
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
       const devices = await navigator.mediaDevices.enumerateDevices();
-      const videoDevices = devices.filter(d => d.kind === "videoinput");
-      
-      cameraSelect.innerHTML = `<option value="">기본 카메라 (자동 감지)</option>`;
-      videoDevices.forEach((dev, idx) => {
-        const opt = document.createElement("option");
-        opt.value = dev.deviceId;
-        opt.textContent = dev.label || `카메라 ${idx + 1} (전자칠판/웹캠)`;
-        cameraSelect.appendChild(opt);
+      const select = $("camera-select");
+      select.innerHTML = '<option value="">기본 카메라 (자동)</option>';
+      devices.filter((d) => d.kind === "videoinput" && d.deviceId).forEach((d, i) => {
+        select.add(new Option(d.label || `카메라 ${i + 1}`, d.deviceId));
       });
+      select.value = deviceId;
+      if (select.selectedIndex < 0) select.value = deviceId = "";
     } catch (err) {
-      console.warn("카메라 장치 목록 초기화 실패:", err);
+      console.warn("카메라 목록을 읽지 못했습니다:", err);
     }
   }
 
-  /**
-   * 초기화 및 게임 시작 (병렬 프리로드)
-   */
-  async function initAndStartGame() {
-    startScreen.classList.add("hidden");
-    loadingOverlay.classList.remove("hidden");
-    loadingStatusText.textContent = "퀴즈 데이터와 카메라를 준비하고 있습니다...";
+  /* ---------- 게임 시작 ---------- */
+
+  async function startGame() {
+    $("start-screen").classList.add("hidden");
+    $("loading-overlay").classList.remove("hidden");
+    $("loading-status-text").textContent = "카메라 사용을 허용해 주세요.";
 
     try {
-      // 1. API 데이터 1회 프리로드
-      const gameDataPromise = ApiService.getGameData();
+      const [data, cameraOk] = await Promise.all([ApiService.getGameData(), prepareCamera()]);
+      const settings = data.settings || {};
+      const questions = data.questions || [];
+      if (!questions.length) throw new Error("출제할 문제가 없습니다. 관리자 페이지에서 문제를 등록해 주세요.");
 
-      // 2. 모션 인식기 초기화
-      if (!motionDetector) {
-        motionDetector = new MotionDetector({
-          videoElement: videoEl,
-          canvasElement: canvasEl,
-          mode: "HEAD_TILT",
-          playMode: playMode,
-          onSelectionProgress: (optIdx, progress) => {
-            if (playMode === "INDIVIDUAL") {
-              updateOptionProgressUI(optIdx, progress);
-            }
-          },
-          onSelectionConfirm: (optIdx) => {
-            if (playMode === "INDIVIDUAL" && !isAnswerLocked) {
-              handleOptionSelected(optIdx);
-            }
-          },
-          onGroupVoteUpdate: (voteData) => {
-            if (playMode === "GROUP") {
-              updateGroupVoteUI(voteData);
-            }
-          },
-          onStatusChange: (statusMsg, isReady) => {
-            if (motionGuideText) motionGuideText.textContent = statusMsg;
-          }
-        });
-      } else {
-        motionDetector.setPlayMode(playMode);
-      }
+      timeLimit = parseInt(settings.TIME_LIMIT_PER_Q, 10) || GAME_CONFIG.DEFAULT_TIME_LIMIT;
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      scene.effects = !reduced && String(settings.ANIMATION_ON).toLowerCase() !== "false";
 
-      const [gameData, detectorReady] = await Promise.all([
-        gameDataPromise,
-        motionDetector.init(selectedDeviceId)
-      ]);
+      queue = questions.map(makeItem);
+      index = 0;
+      isRetry = false;
+      wrongSources = [];
+      stats = { score: 0, combo: 0, maxCombo: 0, correct: 0, total: questions.length, retryOk: 0, retryTotal: 0, group: [], maxPeople: 0 };
+      manual = !cameraOk;
+      noFace = 0;
 
-      // 카메라 목록 재갱신 (권한 획득 후 레이블이 보이므로)
-      initCameraSelect();
+      const group = playMode === "GROUP";
+      $("game-screen").classList.toggle("is-group", group);
+      $("cam-panel").classList.toggle("hidden", !cameraOk);
+      $("people-box").classList.toggle("hidden", !group);
+      $("score-box").classList.toggle("hidden", group);
+      updateScore();
 
-      gameSettings = gameData.settings || {};
-      questions = gameData.questions || [];
-      timeLimit = parseInt(gameSettings.TIME_LIMIT_PER_Q, 10) || 15;
+      $("loading-overlay").classList.add("hidden");
+      $("game-screen").classList.remove("hidden");
+      scene.resize();
+      scene.trail = [];
 
-      if (!questions || questions.length === 0) {
-        alert("출제할 문제가 없습니다. 관리자 페이지에서 문제를 등록해주세요.");
-        location.reload();
-        return;
-      }
-
-      // 모드별 상단 헤더 UI 세팅
-      if (playMode === "GROUP") {
-        gameModeBadgeEl.textContent = "👥 단체 모드";
-        groupHudStats.classList.remove("hidden");
-        individualScoreDisplay.classList.add("hidden");
-        groupVotePanel.classList.remove("hidden");
-        comboBadgeEl.classList.add("hidden");
-      } else {
-        gameModeBadgeEl.textContent = "👤 1인 대표";
-        groupHudStats.classList.add("hidden");
-        individualScoreDisplay.classList.remove("hidden");
-        groupVotePanel.classList.add("hidden");
-      }
-
-      // 게임 화면으로 전환
-      loadingOverlay.classList.add("hidden");
-      gameScreen.classList.remove("hidden");
-
-      // 상태 초기화
-      currentIndex = 0;
-      currentScore = 0;
-      currentCombo = 0;
-      maxCombo = 0;
-      correctCount = 0;
-      groupStatsHistory = [];
-      maxDetectedInGroup = 0;
-      updateScoreUI();
-
-      totalQNumEl.textContent = questions.length;
-      loadNextQuestion();
+      scene.head = null;
+      if (cameraOk) startDecorate();
+      else startQuestions();
     } catch (err) {
-      console.error("게임 초기화 실패:", err);
-      loadingOverlay.classList.add("hidden");
-      alert("게임 로딩 중 오류가 발생했습니다: " + err.message);
-      startScreen.classList.remove("hidden");
+      console.error("게임을 시작하지 못했습니다:", err);
+      $("loading-overlay").classList.add("hidden");
+      $("start-screen").classList.remove("hidden");
+      alert(err.message);
     }
   }
 
-  /**
-   * 다음 문제 로드
-   */
-  function loadNextQuestion() {
-    if (currentIndex >= questions.length) {
+  /** 카메라와 AI를 준비한다. 안 되면 false를 돌려주고 방향키·터치로 진행한다. */
+  async function prepareCamera() {
+    try {
+      detector.setPlayMode(playMode);
+      await detector.startCamera(deviceId);
+      refreshCameraList(); // 권한을 받은 뒤에야 카메라 이름이 보인다
+      $("loading-status-text").textContent = "고개 인식을 준비하고 있습니다.";
+      await Promise.race([
+        detector.preload(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("AI 모델 준비 시간 초과")), GAME_CONFIG.MODEL_WAIT_MS))
+      ]);
+      return true;
+    } catch (err) {
+      console.warn("카메라 없이 진행합니다:", err);
+      return false;
+    }
+  }
+
+  /** 시트의 문제를 게임용으로 바꾼다. */
+  function makeItem(source) {
+    let options = (source.options || []).map((text, i) => ({ text: String(text), ok: i + 1 === Number(source.answer) }));
+    // 단체 모드는 왼쪽/오른쪽 투표라 4지선다를 정답과 오답 하나로 줄인다.
+    if (playMode === "GROUP" && options.length > 2) {
+      const wrong = options.filter((o) => !o.ok);
+      options = shuffle([options.find((o) => o.ok), wrong[Math.floor(Math.random() * wrong.length)]]);
+    }
+    return { source, labels: options.map((o) => o.text), answer: options.findIndex((o) => o.ok) };
+  }
+
+  /** 재도전은 자리를 외워서 맞히지 못하도록 선택지 순서를 섞는다. */
+  function makeRetryItem(source) {
+    const base = makeItem(source);
+    const order = shuffle(base.labels.map((_, i) => i));
+    return { source, labels: order.map((i) => base.labels[i]), answer: order.indexOf(base.answer) };
+  }
+
+  function shuffle(list) {
+    const a = [...list];
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+
+  /* ---------- 단계 전환 ---------- */
+
+  function setPhase(next) {
+    phase = next;
+    phaseTime = 0;
+  }
+
+  /* 얼굴 꾸미기 */
+
+  function startDecorate() {
+    resetRunner(2);
+    scene.gate = null;
+    detector.bigView = true;
+    practiceHold = 0;
+    mouthHold = 0;
+    calibrated = false;
+    $("game-screen").classList.add("is-deco");
+    $("deco-bar").classList.remove("hidden");
+    $("timer-box").classList.add("hidden");
+    $("progress-text").textContent = "준비";
+    showBoard("얼굴 꾸미기", "고개를 똑바로 들고 앞을 보세요", []);
+    detector.startCalibration();
+    setPhase("DECO");
+  }
+
+  function updateDecorate(dt) {
+    const group = playMode === "GROUP";
+    setText($("people-count"), `${detector.getVotes().total}명`);
+    setText($("waiting-count"), `${detector.getVotes().total}명`);
+    if (!detector.hasFace()) {
+      setHint("얼굴이 보이지 않아요. 화면 앞으로 와 주세요");
+      mouthHold = 0;
+      showMouthGauge();
+      return;
+    }
+    if (!calibrated) {
+      setHint("바른 자세를 재고 있어요");
+      practiceHold += dt;
+      if (practiceHold < (group ? 3 : 1.6)) return;
+      calibrated = true;
+      detector.endCalibration();
+      detector.setDecorating(true);
+      $("question-text").textContent = "고개를 기울여 필터를 골라요!";
+      AudioPlayer.playGo();
+    }
+    setHint(group ? "다 정했으면 다 같이 입을 크게 벌려요!" : "마음에 들면 입을 크게 벌려 시작해요!");
+
+    if (!group && detector.soloLook !== shownLook) {
+      shownLook = detector.soloLook;
+      AudioPlayer.playSelect();
+      $("look-list").children[shownLook].scrollIntoView({ block: "nearest", inline: "center" });
+    }
+    [...$("look-list").children].forEach((el, i) => el.classList.toggle("is-on", !group && i === shownLook));
+
+    const open = detector.mouthOpenRatio() >= (group ? GAME_CONFIG.MOUTH_GROUP_RATIO : 1);
+    mouthHold = open ? mouthHold + dt : Math.max(0, mouthHold - dt * 2);
+    showMouthGauge();
+    if (mouthHold >= GAME_CONFIG.MOUTH_HOLD_SEC) finishDecorate();
+  }
+
+  function showMouthGauge() {
+    const percent = Math.min(100, (mouthHold / GAME_CONFIG.MOUTH_HOLD_SEC) * 100);
+    $("deco-done-btn").style.setProperty("--fill", `${percent}%`);
+  }
+
+  function finishDecorate() {
+    if (phase !== "DECO") return;
+    if (!calibrated) detector.endCalibration();
+    detector.setDecorating(false);
+    detector.bigView = false;
+    $("game-screen").classList.remove("is-deco");
+    $("deco-bar").classList.add("hidden");
+    AudioPlayer.playCombo();
+    startPractice();
+  }
+
+  /* 고개 연습 */
+
+  const PRACTICE = [
+    { title: "왼쪽 길로! 고개를 왼쪽으로 기울여 보세요", hint: "기울이면 왼쪽 길로 옮겨 가요" },
+    { title: "이번에는 오른쪽으로 기울여 보세요", hint: "고개를 바로 들면 그 길을 그대로 달려요" }
+  ];
+
+  function startPractice() {
+    detector.resetVotes();
+    $("skip-practice-btn").classList.remove("hidden");
+    $("progress-text").textContent = "연습";
+    showPracticeStep(0);
+    setPhase("PRACTICE");
+  }
+
+  function showPracticeStep(step) {
+    practiceStep = step;
+    practiceHold = 0;
+    phaseTime = 0;
+    showBoard("고개 연습", PRACTICE[step].title, ["왼쪽 길", "오른쪽 길"]);
+    setHint(PRACTICE[step].hint);
+  }
+
+  function startQuestions() {
+    $("skip-practice-btn").classList.add("hidden");
+    $("timer-box").classList.remove("hidden");
+    startQuestion();
+  }
+
+  function startQuestion() {
+    item = queue[index];
+    resetRunner(item.labels.length);
+    detector.resetVotes();
+    remaining = timeLimit;
+    pickedAt = timeLimit;
+    scene.gate = { z: remaining * GAME_CONFIG.RUN_SPEED, labels: item.labels };
+
+    $("progress-text").textContent = `${isRetry ? "재도전 " : ""}${index + 1} / ${queue.length}`;
+    showBoard(item.source.category || "국어", item.source.question, item.labels);
+    updateTimer();
+
+    const chars = item.source.question.length + item.labels.join("").length;
+    readSec = Math.min(GAME_CONFIG.READ_MAX_SEC, Math.max(GAME_CONFIG.READ_MIN_SEC, 1 + chars * GAME_CONFIG.READ_SEC_PER_CHAR));
+    setPhase("READ");
+  }
+
+  function resetRunner(lanes) {
+    scene.lanes = lanes;
+    scene.x = 0;
+    scene.lane = null;
+    scene.speed = 0;
+    scene.trail = [];
+    scene.clearResult();
+    targetLane = null;
+    settled = 0;
+    hideVerdict();
+  }
+
+  /** 문에 닿은 순간 판정 */
+  function judge() {
+    scene.speed = 0;
+    scene.boost = false;
+    if (playMode === "GROUP") judgeGroup();
+    else judgeIndividual();
+    markOptions();
+    setHint("");
+    setPhase("RESULT");
+  }
+
+  function judgeIndividual() {
+    const chosen = scene.lane;
+    const correct = chosen === item.answer;
+    scene.showResult(correct, item.answer, chosen);
+
+    if (correct) {
+      let earned = GAME_CONFIG.RETRY_SCORE;
+      if (isRetry) {
+        stats.retryOk++;
+      } else {
+        stats.correct++;
+        stats.combo++;
+        stats.maxCombo = Math.max(stats.maxCombo, stats.combo);
+        // 기본 100점 + 고른 순간 남은 시간 x 10, 연속 정답마다 10%씩 추가
+        earned = Math.round((100 + Math.ceil(pickedAt) * 10) * (1 + (stats.combo - 1) * 0.1));
+      }
+      stats.score += earned;
+      showVerdict(true, `정답! +${earned}점`, !isRetry && stats.combo >= 2 ? `${stats.combo}문제 연속 정답` : "");
+      if (!isRetry && stats.combo >= 2) AudioPlayer.playCombo();
+      else AudioPlayer.playCorrect();
+      resultSec = GAME_CONFIG.CORRECT_SEC;
+    } else {
+      if (!isRetry) {
+        stats.combo = 0;
+        wrongSources.push(item.source);
+      }
+      showVerdict(false, chosen === null ? "길을 고르지 못했어요" : "아쉬워요!", answerText());
+      AudioPlayer.playWrong();
+      resultSec = GAME_CONFIG.WRONG_SEC;
+    }
+    updateScore();
+  }
+
+  function judgeGroup() {
+    votes = detector.getVotes();
+    const right = item.answer === 0 ? votes.left : votes.right;
+    const wrong = votes.left + votes.right - right;
+    const active = right + wrong;
+    const rate = active ? Math.round((right / active) * 100) : 0;
+    const passed = right > wrong;
+
+    detector.revealAnswer(item.answer + 1);
+    scene.showResult(passed, item.answer, scene.lane);
+    if (isRetry) {
+      if (passed) stats.retryOk++;
+    } else {
+      stats.group.push({ right, wrong, rate });
+      if (!passed) wrongSources.push(item.source);
+    }
+
+    showVerdict(passed, passed ? "우리 반 정답!" : answerText(), active
+      ? `맞은 사람 ${right}명 · 틀린 사람 ${wrong}명 · 정답률 ${rate}%`
+      : "답을 고른 사람이 없어요");
+    if (passed) AudioPlayer.playCorrect();
+    else AudioPlayer.playWrong();
+    resultSec = GAME_CONFIG.GROUP_RESULT_SEC;
+  }
+
+  function answerText() {
+    return `정답은 ${item.answer + 1}번 ‘${item.labels[item.answer]}’`;
+  }
+
+  function nextQuestion() {
+    index++;
+    if (index < queue.length) {
+      startQuestion();
+    } else if (!isRetry && wrongSources.length) {
+      isRetry = true;
+      queue = wrongSources.map(makeRetryItem);
+      index = 0;
+      stats.retryTotal = queue.length;
+      resetRunner(2);
+      scene.gate = null;
+      showBoard("재도전", `틀린 문제 ${queue.length}개, 한 번 더 풀어 봐요!`, []);
+      setHint(playMode === "GROUP" ? "" : `맞히면 ${GAME_CONFIG.RETRY_SCORE}점씩 더 받아요`);
+      AudioPlayer.playCombo();
+      setPhase("NOTICE");
+    } else {
       endGame();
+    }
+  }
+
+  /* ---------- 매 프레임 ---------- */
+
+  let lastTime = performance.now();
+  function frame(now) {
+    // 다른 창을 보다 돌아왔을 때 한꺼번에 시간이 흐르지 않게 한다.
+    const dt = Math.min(0.1, (now - lastTime) / 1000);
+    lastTime = now;
+    if (phase !== "IDLE") {
+      update(dt);
+      scene.head = playMode === "INDIVIDUAL" && detector.hasSprite ? detector.sprite : null;
+      scene.outfit = scene.head ? FACE_FILTERS[detector.soloLook].outfit : "uniform";
+      scene.update(dt);
+      scene.draw();
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  function update(dt) {
+    phaseTime += dt;
+    switch (phase) {
+      case "DECO": return updateDecorate(dt);
+      case "PRACTICE": return updatePractice(dt);
+      case "READ": return updateRead(dt);
+      case "RUN": return updateRun(dt);
+      case "RESULT":
+        if (phaseTime >= resultSec) {
+          hideVerdict();
+          scene.clearResult();
+          setPhase("EXIT");
+        }
+        return;
+      case "EXIT":
+        scene.speed = GAME_CONFIG.RUN_SPEED * 2;
+        scene.gate.z -= scene.speed * dt;
+        if (phaseTime >= 0.4) nextQuestion();
+        return;
+      case "NOTICE":
+        scene.speed = GAME_CONFIG.RUN_SPEED;
+        if (phaseTime >= 2.5) startQuestion();
+        return;
+    }
+  }
+
+  function updatePractice(dt) {
+    if (!detector.hasFace()) {
+      setHint("얼굴이 보이지 않아요. 화면 앞으로 와 주세요");
+      scene.speed = 0;
+      phaseTime = 0;
+      return;
+    }
+    setHint(PRACTICE[practiceStep].hint);
+
+    scene.speed = GAME_CONFIG.RUN_SPEED;
+    moveRunner(dt);
+    const group = playMode === "GROUP";
+    const wantLeft = practiceStep === 0;
+    const done = group
+      ? (wantLeft ? votes.left : votes.right) >= Math.max(1, votes.total * 0.7) || phaseTime > GAME_CONFIG.GROUP_PRACTICE_SEC
+      : scene.lane === (wantLeft ? 0 : 1);
+    practiceHold = done ? practiceHold + dt : 0;
+    if (practiceHold >= 0.7) {
+      AudioPlayer.playCorrect();
+      if (wantLeft) showPracticeStep(1);
+      else startQuestions();
+    }
+  }
+
+  function updateRead(dt) {
+    if (pausedForFace(dt)) {
+      phaseTime -= dt;
+      return;
+    }
+    moveRunner(dt);
+    setHint(playMode === "GROUP" ? "답이 있는 쪽으로 모두 고개를 기울이세요" : "문제를 읽고, 답이 있는 길로 고개를 기울이세요");
+    if (phaseTime >= readSec) {
+      settled = 0;
+      AudioPlayer.playGo();
+      setPhase("RUN");
+    }
+  }
+
+  function updateRun(dt) {
+    if (pausedForFace(dt)) {
+      scene.speed = 0;
+      scene.boost = false;
+      return;
+    }
+    moveRunner(dt);
+
+    // 답을 정하고 바꾸지 않으면 기다리지 않고 빨리 달린다. 바꾸면 원래 속도로 돌아온다.
+    const decided = playMode === "GROUP" ? votes.total > 0 && votes.waiting === 0 && scene.lane !== null : scene.lane !== null;
+    settled = decided ? settled + dt : 0;
+    const boost = settled >= GAME_CONFIG.SETTLE_SEC;
+    const rate = boost ? GAME_CONFIG.BOOST : 1;
+    scene.boost = boost;
+
+    const before = Math.ceil(remaining);
+    remaining = Math.max(0, remaining - dt * rate);
+    scene.speed = GAME_CONFIG.RUN_SPEED * rate;
+    scene.gate.z = remaining * GAME_CONFIG.RUN_SPEED;
+    const after = Math.ceil(remaining);
+    if (after !== before) {
+      updateTimer();
+      if (after > 0 && after <= 3) AudioPlayer.playTick();
+    }
+
+    if (scene.lane === null) setHint(playMode === "GROUP" ? "더 많은 쪽 길로 달려요" : "고개를 기울여 길을 고르세요");
+    else if (boost) setHint("전력 질주! 지금 바꿔도 돼요");
+    else setHint("문에 닿기 전까지 바꿀 수 있어요");
+
+    if (remaining <= 0) judge();
+  }
+
+  /** 얼굴이 사라지면 달리기를 멈추고 기다린다. */
+  function pausedForFace(dt) {
+    if (manual || detector.hasFace()) {
+      noFace = 0;
+      return false;
+    }
+    noFace += dt;
+    if (noFace < GAME_CONFIG.NO_FACE_PAUSE_SEC) return false;
+    setHint("얼굴이 보이지 않아 잠시 멈췄어요. 화면 앞으로 와 주세요");
+    return true;
+  }
+
+  function moveRunner(dt) {
+    const before = scene.lane;
+    const ease = (to, rate) => (scene.x += (to - scene.x) * Math.min(1, dt * rate));
+
+    if (playMode === "GROUP") {
+      votes = detector.getVotes();
+      const active = votes.left + votes.right;
+      ease(active ? ((votes.right - votes.left) / active) * 0.5 : 0, 5);
+      scene.lane = votes.left === votes.right ? null : votes.left > votes.right ? 0 : 1;
+      scene.lean += (0 - scene.lean) * Math.min(1, dt * 8);
+      stats.maxPeople = Math.max(stats.maxPeople, votes.total);
+      updateVotes();
+    } else {
+      const steer = detector.getSteer();
+      if (steer) {
+        targetLane = null;
+        manual = false;
+        const edge = 1 - 1 / scene.lanes;
+        scene.x = Math.max(-edge, Math.min(edge, scene.x + steer * GAME_CONFIG.SIDE_SPEED * dt));
+      } else if (targetLane !== null) {
+        ease(scene.laneCenter(targetLane), 10);
+      } else {
+        ease(scene.lane === null ? 0 : scene.laneCenter(scene.lane), 6); // 고개를 바로 들면 길 가운데로
+      }
+      for (let i = 0; i < scene.lanes; i++) {
+        if (Math.abs(scene.x - scene.laneCenter(i)) < 0.75 / scene.lanes) scene.lane = i;
+      }
+      const lean = Math.max(-25, Math.min(25, detector.getTilt()));
+      scene.lean += (lean - scene.lean) * Math.min(1, dt * 12);
+    }
+
+    if (scene.lane !== before) {
+      settled = 0;
+      pickedAt = remaining;
+      if (scene.lane !== null) AudioPlayer.playSelect();
+      markOptions();
+    }
+  }
+
+  /* ---------- 키보드·터치 ---------- */
+
+  const canSteer = () => phase === "READ" || phase === "RUN";
+
+  function pickLane(lane) {
+    if (!canSteer() || playMode !== "INDIVIDUAL") return;
+    manual = true;
+    targetLane = Math.max(0, Math.min(scene.lanes - 1, lane));
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (phase === "DECO" && e.key === "Enter" && e.target === document.body) finishDecorate();
+    if (!canSteer()) return;
+    if (playMode === "GROUP") {
+      // 단체 모드: 선생님이 투표를 바로 마감한다.
+      if (e.key === " " || e.key === "Enter") {
+        e.preventDefault();
+        judge();
+      }
+      return;
+    }
+    const half = scene.lanes / 2;
+    const current = targetLane !== null ? targetLane : scene.lane;
+    if (e.key === "ArrowLeft") pickLane(current === null ? half - 1 : current - 1);
+    else if (e.key === "ArrowRight") pickLane(current === null ? half : current + 1);
+    else if (Number(e.key) >= 1 && Number(e.key) <= scene.lanes) pickLane(Number(e.key) - 1);
+  });
+
+  /* ---------- 화면 글자 ---------- */
+
+  function showBoard(category, question, labels) {
+    $("question-category").textContent = category;
+    $("question-text").textContent = question;
+    const box = $("options-container");
+    box.style.setProperty("--lanes", labels.length || 1);
+    box.classList.toggle("is-four", labels.length > 2);
+    box.replaceChildren(...labels.map((text, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "option";
+      btn.style.setProperty("--lane", LANE_COLORS[i]);
+      const num = document.createElement("span");
+      num.className = "option-num";
+      num.textContent = i + 1;
+      const label = document.createElement("span");
+      label.className = "option-text";
+      label.textContent = text;
+      const count = document.createElement("span");
+      count.className = "option-count";
+      btn.append(num, label, count);
+      btn.addEventListener("click", () => pickLane(i));
+      return btn;
+    }));
+    markOptions();
+    if (playMode === "GROUP") updateVotes();
+  }
+
+  function markOptions() {
+    [...$("options-container").children].forEach((el, i) => {
+      el.classList.toggle("is-picked", !scene.result && i === scene.lane);
+      el.classList.toggle("is-answer", !!scene.result && i === scene.result.answer);
+      el.classList.toggle("is-wrong", !!scene.result && i === scene.result.chosen && !scene.result.correct);
+    });
+  }
+
+  function setText(el, text) {
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+
+  function updateVotes() {
+    const counts = $("options-container").querySelectorAll(".option-count");
+    setText(counts[0], `${votes.left}명`);
+    setText(counts[1], `${votes.right}명`);
+    setText($("people-count"), `${votes.total}명`);
+    setText($("waiting-count"), `${votes.waiting}명`);
+  }
+
+  function updateTimer() {
+    setText($("timer-text"), String(Math.ceil(remaining)));
+    $("timer-box").classList.toggle("is-urgent", remaining <= 3);
+  }
+
+  function updateScore() {
+    setText($("current-score-val"), stats.score.toLocaleString());
+    $("combo-badge").classList.toggle("hidden", stats.combo < 2);
+    setText($("current-combo-val"), String(stats.combo));
+  }
+
+  function setHint(text) {
+    setText($("hint"), text);
+    $("hint").classList.toggle("hidden", !text);
+  }
+
+  function showVerdict(ok, main, sub) {
+    const el = $("verdict");
+    el.className = `verdict ${ok ? "is-ok" : "is-no"}`;
+    $("verdict-main").textContent = main;
+    $("verdict-sub").textContent = sub;
+  }
+
+  function hideVerdict() {
+    $("verdict").className = "verdict hidden";
+  }
+
+  /* ---------- 끝 ---------- */
+
+  function endGame() {
+    setPhase("IDLE");
+    $("game-screen").classList.add("hidden");
+    AudioPlayer.playFanfare();
+    const group = playMode === "GROUP";
+
+    $("individual-ranking-section").classList.toggle("hidden", group);
+    $("retry-line").classList.toggle("hidden", !stats.retryTotal);
+    $("retry-line").textContent = `재도전에서 ${stats.retryTotal}문제 중 ${stats.retryOk}문제를 다시 맞혔어요`;
+
+    if (!group) {
+      $("result-main-title").textContent = "완주했어요!";
+      $("final-score-label").textContent = "최종 점수";
+      $("stat-title-1").textContent = "맞힌 문제";
+      $("stat-title-2").textContent = "최대 연속 정답";
+      $("stat-title-3").textContent = "정답률";
+      RankingManager.showResult({
+        totalScore: stats.score,
+        correctCount: stats.correct,
+        totalCount: stats.total,
+        maxCombo: stats.maxCombo
+      }, startGame);
       return;
     }
 
-    isAnswerLocked = false;
-    currentChosenOption = null;
-    chosenTimeLeft = 0;
-    currentQuestion = questions[currentIndex];
-    currentQNumEl.textContent = currentIndex + 1;
-
-    // 모션 모드 전환
-    if (currentQuestion.type === "4지선다" && playMode === "INDIVIDUAL") {
-      motionDetector.setMode("FINGER_COUNT");
-      motionGuideText.textContent = "💡 손가락 개수(1~4개)를 펴서 번호를 선택하세요! (제한시간 종료 시 최종 판정)";
-    } else {
-      motionDetector.setMode("HEAD_TILT");
-      if (playMode === "GROUP") {
-        motionGuideText.textContent = "💡 학생 전원: 고개를 왼쪽(1번) 또는 오른쪽(2번)으로 기울여 투표하세요! (Enter: 조기마감)";
-      } else {
-        motionGuideText.textContent = "💡 도전자: 고개를 왼쪽(1번) 또는 오른쪽(2번)으로 기울여 선택하세요! (제한시간 종료 시 최종 판정)";
-      }
-    }
-
-    motionDetector.resetSelection();
-    motionDetector.setQuestionResultMode({ isRevealed: false, correctAnswer: null });
-
-    // 칠판 UI 렌더링
-    questionCategoryEl.textContent = currentQuestion.category || "국어";
-    questionTextEl.textContent = currentQuestion.question;
-
-    // 선택지 생성
-    renderOptionsUI(currentQuestion);
-
-    // 카드 회전 애니메이션
-    questionCard.classList.remove("card-enter");
-    void questionCard.offsetWidth; // 트리거 리플로우
-    questionCard.classList.add("card-enter");
-
-    // 투표 바 리셋
-    if (playMode === "GROUP") {
-      resetGroupVoteBar();
-    }
-
-    // 타이머 시작
-    startTimer();
-  }
-
-  /**
-   * 선택지 렌더링
-   */
-  function renderOptionsUI(question) {
-    optionsContainer.innerHTML = "";
-    const is4 = question.type === "4지선다";
-    optionsContainer.className = is4 ? "options-grid-4" : "options-grid-2";
-
-    const opts = question.options || [];
-    opts.forEach((optText, idx) => {
-      const optIndex = idx + 1;
-      const btn = document.createElement("div");
-      btn.className = `option-bubble option-${optIndex}`;
-      btn.id = `option-bubble-${optIndex}`;
-      btn.innerHTML = `
-        <div class="option-progress-bar" id="opt-prog-${optIndex}"></div>
-        <div class="option-content">
-          <span class="option-badge">${optIndex}</span>
-          <span class="option-text">${escapeHtml(optText)}</span>
-        </div>
-      `;
-
-      // 클릭 시 대체 선택 가능 (개인 모드 시)
-      btn.addEventListener("click", () => {
-        if (!isAnswerLocked && playMode === "INDIVIDUAL") {
-          handleOptionSelected(optIndex);
-        }
-      });
-
-      optionsContainer.appendChild(btn);
-    });
-  }
-
-  /**
-   * 단체 모드 실시간 투표 UI 업데이트 (상단 바 및 인원 표시)
-   */
-  function updateGroupVoteUI(voteData) {
-    lastGroupVoteData = voteData;
-    if (voteData.totalCount > maxDetectedInGroup) {
-      maxDetectedInGroup = voteData.totalCount;
-    }
-
-    detectedStudentsCountEl.textContent = voteData.totalCount;
-    groupOpt1CountEl.textContent = voteData.option1Count;
-    groupOpt2CountEl.textContent = voteData.option2Count;
-    groupNeutralCountEl.textContent = voteData.neutralCount;
-
-    // 투표 비율 바 계산
-    const activeTotal = voteData.option1Count + voteData.option2Count;
-    if (activeTotal > 0) {
-      const p1 = Math.round((voteData.option1Count / activeTotal) * 100);
-      const p2 = 100 - p1;
-      voteBar1.style.width = `${p1}%`;
-      voteBar2.style.width = `${p2}%`;
-    } else {
-      voteBar1.style.width = `50%`;
-      voteBar2.style.width = `50%`;
-    }
-
-    // 선택지 버블 하이라이트 가이드
-    const bubble1 = document.getElementById("option-bubble-1");
-    const bubble2 = document.getElementById("option-bubble-2");
-    if (bubble1 && bubble2) {
-      if (voteData.option1Count > voteData.option2Count) {
-        bubble1.classList.add("highlighted");
-        bubble2.classList.remove("highlighted");
-      } else if (voteData.option2Count > voteData.option1Count) {
-        bubble2.classList.add("highlighted");
-        bubble1.classList.remove("highlighted");
-      } else {
-        bubble1.classList.remove("highlighted");
-        bubble2.classList.remove("highlighted");
-      }
-    }
-  }
-
-  function resetGroupVoteBar() {
-    voteBar1.style.width = "50%";
-    voteBar2.style.width = "50%";
-    groupOpt1CountEl.textContent = "0";
-    groupOpt2CountEl.textContent = "0";
-    groupNeutralCountEl.textContent = "0";
-    document.querySelectorAll(".option-bubble").forEach(b => b.classList.remove("highlighted"));
-  }
-
-  /**
-   * 개인 모드 유지 진행도 UI 업데이트
-   */
-  function updateOptionProgressUI(optIndex, progress) {
-    const bubbles = document.querySelectorAll(".option-bubble");
-    bubbles.forEach(b => b.classList.remove("highlighted"));
-
-    if (optIndex > 0) {
-      const targetBubble = document.getElementById(`option-bubble-${optIndex}`);
-      const progressBar = document.getElementById(`opt-prog-${optIndex}`);
-      if (targetBubble && progressBar) {
-        targetBubble.classList.add("highlighted");
-        progressBar.style.width = `${progress * 100}%`;
-        if (progress > 0.05 && progress < 0.2) {
-          AudioPlayer.playSelect();
-        }
-      }
-    } else {
-      document.querySelectorAll(".option-progress-bar").forEach(p => {
-        p.style.width = "0%";
-      });
-    }
-  }
-
-  /**
-   * 타이머 루프
-   */
-  function startTimer() {
-    clearInterval(timerInterval);
-    timeLeft = timeLimit;
-    updateTimerUI();
-
-    timerInterval = setInterval(() => {
-      timeLeft--;
-      updateTimerUI();
-
-      if (timeLeft <= 3 && timeLeft > 0) {
-        AudioPlayer.playTick();
-      }
-
-      if (timeLeft <= 0) {
-        clearInterval(timerInterval);
-        handleTimeOut();
-      }
-    }, 1000);
-  }
-
-  function updateTimerUI() {
-    timerTextEl.textContent = timeLeft;
-    const circleLength = 2 * Math.PI * 45;
-    const offset = circleLength * (1 - timeLeft / timeLimit);
-    timerCircleEl.style.strokeDasharray = `${circleLength}`;
-    timerCircleEl.style.strokeDashoffset = `${offset}`;
-
-    if (timeLeft <= 3) {
-      timerCircleEl.style.stroke = "#ef4444";
-    } else if (timeLeft <= 7) {
-      timerCircleEl.style.stroke = "#f59e0b";
-    } else {
-      timerCircleEl.style.stroke = "#10b981";
-    }
-  }
-
-  /**
-   * 정답 선택 처리 (개인 모드: 실시간 선택 및 변경, 타이머는 계속 진행)
-   */
-  function handleOptionSelected(chosenIndex) {
-    if (isAnswerLocked) return;
-
-    currentChosenOption = chosenIndex;
-    chosenTimeLeft = timeLeft;
-
-    // 선택지 UI 상태 업데이트
-    document.querySelectorAll(".option-bubble").forEach(b => b.classList.remove("is-selected"));
-    const selectedBubble = document.getElementById(`option-bubble-${chosenIndex}`);
-    if (selectedBubble) {
-      selectedBubble.classList.add("is-selected");
-    }
-
-    AudioPlayer.playSelect();
-    motionGuideText.textContent = `✔️ [${chosenIndex}번] 선택됨! (남은 시간 ${timeLeft}초 동안 자유롭게 변경 가능)`;
-  }
-
-  /**
-   * 제한시간 종료 시점의 최종 판정 처리
-   */
-  function handleTimeOut() {
-    if (isAnswerLocked) return;
-    isAnswerLocked = true;
-
-    if (playMode === "GROUP") {
-      handleGroupQuestionEnd();
-    } else {
-      finalizeIndividualAnswer();
-    }
-  }
-
-  /**
-   * 개인 모드 제한시간 종료 시 최종 정오답 판정
-   */
-  function finalizeIndividualAnswer() {
-    if (currentChosenOption === null) {
-      // 아무것도 선택하지 않은 채 제한시간 종료
-      showIndividualAnswerFeedback(false, null, true);
-    } else {
-      const isCorrect = currentChosenOption === currentQuestion.answer;
-      showIndividualAnswerFeedback(isCorrect, currentChosenOption, false);
-    }
-  }
-
-  /**
-   * 단체 모드 문제 종료 및 맞은 사람 / 틀린 사람 수 집계 발표
-   */
-  function handleGroupQuestionEnd() {
-    if (isAnswerLocked && groupResultOverlay.classList.contains("hidden") === false) return;
-    isAnswerLocked = true;
-    clearInterval(timerInterval);
-
-    const answer = currentQuestion.answer;
-    const correctVoters = answer === 1 ? lastGroupVoteData.option1Count : lastGroupVoteData.option2Count;
-    const wrongVoters = answer === 1 ? lastGroupVoteData.option2Count : lastGroupVoteData.option1Count;
-    const totalActive = correctVoters + wrongVoters;
-    const correctRate = totalActive > 0 ? Math.round((correctVoters / totalActive) * 100) : 0;
-
-    // 기록 누적
-    groupStatsHistory.push({
-      questionIndex: currentIndex + 1,
-      correctCount: correctVoters,
-      wrongCount: wrongVoters,
-      rate: correctRate,
-      totalDetected: lastGroupVoteData.totalCount
-    });
-
-    // 1. 캔버스에 학생별 ⭕/❌ 뱃지 즉시 공개!
-    motionDetector.setQuestionResultMode({
-      isRevealed: true,
-      correctAnswer: answer
-    });
-
-    // 2. 선택지 버튼 색상 표시
-    const correctBubble = document.getElementById(`option-bubble-${answer}`);
-    if (correctBubble) correctBubble.classList.add("correct-choice");
-
-    // 3. 단체 모드 결과 배너 표시
-    groupResultTitle.textContent = `🎉 정답은 [${answer}번] 입니다!`;
-    groupCorrectCountEl.textContent = `${correctVoters}명`;
-    groupWrongCountEl.textContent = `${wrongVoters}명`;
-    groupCorrectRateEl.textContent = `${correctRate}%`;
-
-    if (correctRate >= 50 && correctVoters > 0) {
-      groupResultDesc.textContent = `👏 훌륭합니다! 우리 반 과반수가 정답을 맞혔습니다!`;
-      AudioPlayer.playCorrect();
-      triggerConfetti();
-    } else if (correctVoters > 0) {
-      groupResultDesc.textContent = `💪 아쉽네요! 다음 문제에서는 더 많은 학생이 도전해보세요!`;
-      AudioPlayer.playWrong();
-    } else {
-      groupResultDesc.textContent = `🔔 정답자가 없습니다. 다음 문제에 집중해주세요!`;
-      AudioPlayer.playWrong();
-    }
-
-    groupResultOverlay.classList.remove("hidden");
-
-    // 4. 2.8초 후 다음 문제로 진행
-    setTimeout(() => {
-      groupResultOverlay.classList.add("hidden");
-      motionDetector.setQuestionResultMode({ isRevealed: false, correctAnswer: null });
-      currentIndex++;
-      loadNextQuestion();
-    }, 2800);
-  }
-
-  /**
-   * 개인 모드 정오답 피드백 및 점수 계산
-   */
-  function showIndividualAnswerFeedback(isCorrect, chosenIndex, isTimeout = false) {
-    const targetBubble = chosenIndex ? document.getElementById(`option-bubble-${chosenIndex}`) : null;
-    const correctBubble = document.getElementById(`option-bubble-${currentQuestion.answer}`);
-
-    if (isCorrect) {
-      correctCount++;
-      currentCombo++;
-      if (currentCombo > maxCombo) maxCombo = currentCombo;
-
-      // 점수 공식: 기본 100점 + (선택 시점 남은 시간 x 10) + (콤보 보너스 10%씩)
-      const baseScore = 100;
-      const speedBonus = chosenTimeLeft * 10;
-      const comboMultiplier = 1 + (currentCombo - 1) * 0.1;
-      const earned = Math.round((baseScore + speedBonus) * comboMultiplier);
-      currentScore += earned;
-
-      if (targetBubble) targetBubble.classList.add("correct-choice");
-      
-      AudioPlayer.playCorrect();
-      if (currentCombo >= 2) {
-        setTimeout(() => AudioPlayer.playCombo(), 250);
-      }
-
-      showFeedbackOverlay(true, `정답! +${earned}점`, currentCombo);
-      triggerConfetti();
-    } else {
-      currentCombo = 0;
-      if (targetBubble) targetBubble.classList.add("wrong-choice");
-      if (correctBubble) correctBubble.classList.add("correct-choice");
-
-      AudioPlayer.playWrong();
-      questionCard.classList.add("shake-card");
-      showFeedbackOverlay(false, isTimeout ? "시간 초과 (미선택)!" : "오답!", 0);
-    }
-
-    updateScoreUI();
-
-    setTimeout(() => {
-      questionCard.classList.remove("shake-card");
-      hideFeedbackOverlay();
-      currentIndex++;
-      loadNextQuestion();
-    }, 1800);
-  }
-
-  function updateScoreUI() {
-    scoreValEl.textContent = currentScore.toLocaleString();
-    if (currentCombo >= 2) {
-      comboBadgeEl.classList.remove("hidden");
-      comboValEl.textContent = currentCombo;
-    } else {
-      comboBadgeEl.classList.add("hidden");
-    }
-  }
-
-  function showFeedbackOverlay(isSuccess, text, combo) {
-    feedbackOverlay.classList.remove("hidden", "feedback-correct", "feedback-wrong");
-    feedbackOverlay.classList.add(isSuccess ? "feedback-correct" : "feedback-wrong");
-    
-    let comboHtml = combo >= 2 ? `<div class="feedback-combo">${combo} COMBO 🔥</div>` : "";
-    feedbackText.innerHTML = `<span>${text}</span>${comboHtml}`;
-  }
-
-  function hideFeedbackOverlay() {
-    feedbackOverlay.classList.add("hidden");
-  }
-
-  /**
-   * 폭죽 컨페티 효과
-   */
-  function triggerConfetti() {
-    const confettiContainer = document.getElementById("confetti-container");
-    if (!confettiContainer) return;
-
-    confettiContainer.innerHTML = "";
-    const colors = ["#f43f5e", "#3b82f6", "#10b981", "#fbbf24", "#a855f7"];
-
-    for (let i = 0; i < 40; i++) {
-      const piece = document.createElement("div");
-      piece.className = "confetti-particle";
-      piece.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
-      piece.style.left = `${Math.random() * 100}%`;
-      piece.style.top = `${Math.random() * 20}%`;
-      piece.style.transform = `rotate(${Math.random() * 360}deg)`;
-      piece.style.animationDelay = `${Math.random() * 0.3}s`;
-      piece.style.animationDuration = `${0.8 + Math.random() * 0.6}s`;
-      confettiContainer.appendChild(piece);
-    }
-
-    setTimeout(() => {
-      confettiContainer.innerHTML = "";
-    }, 1800);
-  }
-
-  /**
-   * 게임 종료 (개인 vs 단체 분기)
-   */
-  function endGame() {
-    clearInterval(timerInterval);
-    gameScreen.classList.add("hidden");
-    AudioPlayer.playFanfare();
-
-    if (playMode === "GROUP") {
-      // 단체 모드 종료 화면 세팅
-      resultMainTitle.textContent = "🎉 우리 반 단체 퀴즈 완료!";
-      finalScoreLabel.textContent = "학급 평균 정답률";
-
-      let totalRates = 0;
-      let totalCorrect = 0;
-      let totalWrong = 0;
-      groupStatsHistory.forEach(s => {
-        totalRates += s.rate;
-        totalCorrect += s.correctCount;
-        totalWrong += s.wrongCount;
-      });
-      const avgRate = groupStatsHistory.length > 0 ? Math.round(totalRates / groupStatsHistory.length) : 0;
-
-      finalScoreVal.textContent = `${avgRate}%`;
-      statTitle1.textContent = "총 정답 누적";
-      correctStatEl.textContent = `${totalCorrect}명`;
-      statTitle2.textContent = "최대 참여 학생";
-      maxComboStatEl.textContent = `${maxDetectedInGroup}명`;
-      statTitle3.textContent = "총 문제 수";
-      accuracyStatEl.textContent = `${questions.length}문제`;
-
-      individualRankingSection.classList.add("hidden");
-
-      const resultScreen = document.getElementById("result-screen");
-      resultScreen.classList.remove("hidden");
-
-      const restartBtn = document.getElementById("restart-game-btn");
-      restartBtn.onclick = () => {
-        resultScreen.classList.add("hidden");
-        initAndStartGame();
-      };
-    } else {
-      // 개인 모드 종료 화면 세팅
-      resultMainTitle.textContent = "🎉 퀴즈 종료!";
-      finalScoreLabel.textContent = "최종 획득 점수";
-      statTitle1.textContent = "맞힌 문제";
-      statTitle2.textContent = "최대 콤보";
-      statTitle3.textContent = "정답률";
-      individualRankingSection.classList.remove("hidden");
-
-      RankingManager.showResult({
-        totalScore: currentScore,
-        correctCount: correctCount,
-        totalCount: questions.length,
-        maxCombo: maxCombo
-      }, () => {
-        initAndStartGame();
-      });
-    }
-  }
-
-  function escapeHtml(str) {
-    if (!str) return "";
-    return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const list = stats.group;
+    const average = list.length ? Math.round(list.reduce((s, g) => s + g.rate, 0) / list.length) : 0;
+    $("result-main-title").textContent = "우리 반 완주!";
+    $("final-score-label").textContent = "우리 반 평균 정답률";
+    $("final-score-val").textContent = `${average}%`;
+    $("stat-title-1").textContent = "우리 반이 통과한 문제";
+    $("correct-stat").textContent = `${list.filter((g) => g.right > g.wrong).length} / ${stats.total}`;
+    $("stat-title-2").textContent = "최대 참여 인원";
+    $("max-combo-stat").textContent = `${stats.maxPeople}명`;
+    $("stat-title-3").textContent = "누적 정답";
+    $("accuracy-stat").textContent = `${list.reduce((s, g) => s + g.right, 0)}명`;
+    $("restart-game-btn").onclick = () => {
+      $("result-screen").classList.add("hidden");
+      startGame();
+    };
+    $("result-screen").classList.remove("hidden");
   }
 });

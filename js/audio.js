@@ -67,6 +67,30 @@ class SoundEffects {
     osc.stop(now + 0.1);
   }
 
+  /** 출발 신호 */
+  playGo() {
+    if (!this.enabled) return;
+    this._initContext();
+    if (!this.ctx) return;
+
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    const now = this.ctx.currentTime;
+
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(330, now);
+    osc.frequency.exponentialRampToValueAtTime(990, now + 0.25);
+
+    gain.gain.setValueAtTime(0.18, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+
+    osc.start(now);
+    osc.stop(now + 0.3);
+  }
+
   playCorrect() {
     if (!this.enabled) return;
     this._initContext();

@@ -171,7 +171,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (settings) {
         if (settings.TOTAL_QUESTIONS) document.getElementById("setting-total-q").value = settings.TOTAL_QUESTIONS;
         if (settings.TIME_LIMIT_PER_Q) document.getElementById("setting-time-limit").value = settings.TIME_LIMIT_PER_Q;
-        if (settings.MOTION_MODE) document.getElementById("setting-motion-mode").value = settings.MOTION_MODE;
+        // 모션 방식은 고개 기울임 하나뿐이라 시트의 옛 값(FINGER_COUNT 등)은 불러오지 않는다.
         if (typeof settings.ANIMATION_ON !== "undefined") {
           document.getElementById("setting-animation").checked = settings.ANIMATION_ON;
         }

@@ -3,255 +3,161 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>모두의 모션인식 퀴즈 - 국어 교실 실시간 퀴즈</title>
-  
+  <title>모두의 모션인식 퀴즈 - 고개로 달리는 국어 퀴즈</title>
+
   <!-- Pretendard & Jua 폰트 -->
-  <link rel="stylesheet" as="style" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
+  <link rel="stylesheet" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Jua&display=swap" rel="stylesheet">
 
-  <!-- 스타일시트 -->
+  <!-- style.css: 관리자 화면과 함께 쓰는 공통 모양 / game.css: 게임 화면 -->
   <link rel="stylesheet" href="css/style.css">
-
-  <!-- MediaPipe Tasks Vision CDN (ESM 모듈 방식으로 글로벌 변수 노출) -->
-  <script type="module">
-    import { FilesetResolver, FaceLandmarker, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest";
-    window.FilesetResolver = FilesetResolver;
-    window.FaceLandmarker = FaceLandmarker;
-    window.HandLandmarker = HandLandmarker;
-  </script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.js" crossorigin="anonymous"></script>
+  <link rel="stylesheet" href="css/game.css">
 </head>
-<body>
+<body class="game-body">
 
-  <!-- 전체 앱 컨테이너 -->
-  <main class="app-container">
-
-    <!-- 1. 웹캠 및 캔버스 비전 레이어 -->
-    <div class="webcam-container">
-      <video id="webcam-video" playsinline autoplay muted></video>
-      <canvas id="webcam-canvas" width="640" height="480"></canvas>
-    </div>
-
-    <!-- 2. 게임 메인 UI 오버레이 -->
-    <div id="game-screen" class="ui-overlay hidden">
-      
-      <!-- 상단 헤더 (진행도, 원형 타이머, 점수/콤보) -->
-      <header class="game-header interactive">
-        <div class="hud-left">
-          <div class="quiz-progress-badge">
-            Q <span id="current-q-num">1</span> / <span id="total-q-num">5</span>
-          </div>
-          <div id="combo-badge" class="combo-badge hidden">
-            🔥 <span id="current-combo-val">2</span> COMBO
-          </div>
-          <!-- 현재 모드 뱃지 -->
-          <div id="game-mode-badge" class="mode-badge">
-            👤 1인 대표
-          </div>
-        </div>
-
-        <!-- 중앙 원형 SVG 타이머 -->
-        <div class="timer-container">
-          <svg class="timer-svg" viewBox="0 0 100 100">
-            <circle class="timer-bg" cx="50" cy="50" r="45"></circle>
-            <circle id="timer-circle-progress" class="timer-progress" cx="50" cy="50" r="45" stroke-dasharray="283" stroke-dashoffset="0"></circle>
-          </svg>
-          <span id="timer-text" class="timer-text">15</span>
-        </div>
-
-        <div class="hud-right">
-          <!-- 단체 모드용 실시간 학생 감지 수 -->
-          <div id="group-hud-stats" class="group-hud-stats hidden">
-            <span>👥 인식 학생: <strong id="detected-students-count">0</strong>명</span>
-          </div>
-          <!-- 개인 모드 점수 -->
-          <div id="individual-score-display" class="score-display">
-            <span class="score-label">Score</span>
-            <span id="current-score-val" class="score-val">0</span>
-          </div>
-        </div>
-      </header>
-
-      <!-- 단체 모드 전용: 실시간 학급 투표 게이지 바 -->
-      <div id="group-vote-panel" class="group-vote-panel interactive hidden">
-        <div class="vote-meta">
-          <span class="vote-label-left">👈 1번 선택: <strong id="group-opt1-count">0</strong>명</span>
-          <span class="vote-label-center">대기: <span id="group-neutral-count">0</span>명</span>
-          <span class="vote-label-right">👉 2번 선택: <strong id="group-opt2-count">0</strong>명</span>
-        </div>
-        <div class="vote-bar-wrapper">
-          <div id="vote-bar-1" class="vote-bar-fill opt1-fill" style="width: 50%;"></div>
-          <div id="vote-bar-2" class="vote-bar-fill opt2-fill" style="width: 50%;"></div>
-        </div>
+  <!-- 1. 게임 화면 -->
+  <main id="game-screen" class="game hidden">
+    <header class="hud">
+      <div class="hud-group">
+        <span id="progress-text" class="hud-progress">1 / 5</span>
+        <span id="combo-badge" class="hud-combo hidden"><span id="current-combo-val">2</span>연속 정답</span>
       </div>
-
-      <!-- 중앙 칠판형 문제 카드 -->
-      <section class="question-section interactive">
-        <div id="question-card" class="chalkboard-card card-enter">
-          <span id="question-category" class="question-badge">국어 맞춤법</span>
-          <h2 id="question-text" class="question-text">문제가 여기에 표시됩니다.</h2>
-        </div>
-        <div id="motion-guide-text" class="motion-guide-bar">
-          💡 고개를 좌/우로 기울여 선택지를 선택하세요!
-        </div>
-      </section>
-
-      <!-- 하단 선택지 영역 (2지선다 / 4지선다) -->
-      <section class="options-section interactive">
-        <div id="options-container" class="options-grid-2">
-          <!-- JS 동적 생성 -->
-        </div>
-      </section>
-
-      <!-- 정오답 피드백 팝업 -->
-      <div id="feedback-overlay" class="feedback-overlay hidden">
-        <div id="feedback-text">정답!</div>
+      <div id="timer-box" class="hud-timer">문까지 <strong id="timer-text">15</strong>초</div>
+      <div class="hud-group">
+        <span id="people-box" class="hud-people hidden">참여 <strong id="people-count">0명</strong> · 고민 중 <strong id="waiting-count">0명</strong></span>
+        <span id="score-box"><strong id="current-score-val">0</strong>점</span>
+        <button type="button" id="sound-btn" class="hud-sound" aria-label="소리 끄기">🔊</button>
       </div>
+    </header>
 
-      <!-- 단체 모드 전용 결과 피드백 배너 -->
-      <div id="group-result-overlay" class="group-result-overlay hidden">
-        <div class="group-result-card">
-          <h3 id="group-result-title" class="group-result-title">🎉 문제 결과 발표</h3>
-          <div class="group-result-stats">
-            <div class="res-stat correct-stat-box">
-              <span class="res-label">맞은 사람</span>
-              <span id="group-correct-count" class="res-val">0명</span>
-            </div>
-            <div class="res-stat wrong-stat-box">
-              <span class="res-label">틀린 사람</span>
-              <span id="group-wrong-count" class="res-val">0명</span>
-            </div>
-            <div class="res-stat rate-stat-box">
-              <span class="res-label">정답률</span>
-              <span id="group-correct-rate" class="res-val">0%</span>
-            </div>
-          </div>
-          <p id="group-result-desc" class="group-result-desc">잠시 후 다음 문제로 넘어갑니다...</p>
-        </div>
+    <!-- 칠판: 문제와 선택지. 선택지는 길과 같은 순서로 놓인다 -->
+    <section class="board">
+      <span id="question-category" class="board-category">국어</span>
+      <h2 id="question-text" class="board-question"></h2>
+      <div id="options-container" class="options"></div>
+    </section>
+
+    <!-- 원고지 길과 카메라 -->
+    <section class="stage">
+      <canvas id="scene"></canvas>
+      <div id="cam-panel" class="cam">
+        <video id="webcam-video" playsinline autoplay muted></video>
+        <canvas id="webcam-canvas"></canvas>
       </div>
-
-    </div>
-
+      <!-- 얼굴 꾸미기 -->
+      <div id="deco-bar" class="deco-bar hidden">
+        <div id="look-list" class="look-list"></div>
+        <button type="button" id="deco-done-btn" class="deco-done"><span>이 모습으로 시작</span></button>
+      </div>
+      <div id="verdict" class="verdict hidden" role="status">
+        <div id="verdict-main" class="verdict-main"></div>
+        <div id="verdict-sub" class="verdict-sub"></div>
+      </div>
+      <div class="stage-foot">
+        <p id="hint" class="hint hidden"></p>
+        <button type="button" id="skip-practice-btn" class="skip-btn hidden">연습 건너뛰기</button>
+      </div>
+    </section>
   </main>
 
-  <!-- 폭죽 컨페티 컨테이너 -->
-  <div id="confetti-container"></div>
-
-  <!-- 3. 시작 화면 모달 -->
+  <!-- 2. 시작 화면 -->
   <div id="start-screen" class="modal-backdrop">
     <div class="start-card">
-      <h1 class="start-title">모두의 모션인식 퀴즈 🎓</h1>
-      <p class="start-desc">전자칠판 & 모바일 완벽 호환! 손대지 않고 <strong>고개 동작</strong>으로 푸는 실시간 국어 퀴즈</p>
+      <h1 class="start-title">모두의 모션인식 퀴즈</h1>
+      <p class="start-desc">얼굴을 꾸미고, 고개를 기울여 정답 문으로 달려가세요.</p>
 
-      <!-- 모드 선택 탭 (1인 대표 vs 단체) -->
-      <div class="mode-select-box">
-        <div class="mode-label-header">🎮 플레이 모드를 선택하세요</div>
-        <div class="mode-toggle-group">
-          <button type="button" id="mode-individual-btn" class="mode-toggle-btn active">
-            <span class="mode-icon">👤</span>
-            <span class="mode-btn-title">1인 대표 모드</span>
-            <span class="mode-btn-desc">화면 정중앙 학생 얼굴 집중 인식</span>
-          </button>
-          <button type="button" id="mode-group-btn" class="mode-toggle-btn">
-            <span class="mode-icon">👥</span>
-            <span class="mode-btn-title">우리 반 단체 모드</span>
-            <span class="mode-btn-desc">여러 명 동시 인식 + 맞은/틀린 사람 수 집계</span>
-          </button>
-        </div>
+      <div class="mode-toggle-group">
+        <button type="button" id="mode-individual-btn" class="mode-toggle-btn active" aria-pressed="true">
+          <span class="mode-btn-title">1인 대표</span>
+          <span class="mode-btn-desc">가운데 선 학생의 고개로 달려요</span>
+        </button>
+        <button type="button" id="mode-group-btn" class="mode-toggle-btn" aria-pressed="false">
+          <span class="mode-btn-title">우리 반 단체</span>
+          <span class="mode-btn-desc">더 많은 친구가 고른 길로 달려요</span>
+        </button>
       </div>
 
-      <!-- 카메라 장치 선택 (전자칠판 내장/외장 카메라 스위칭) -->
       <div class="camera-select-box">
-        <label for="camera-select" class="camera-select-label">📷 카메라 선택 (전자칠판 웹캠 전환):</label>
+        <label for="camera-select" class="camera-select-label">카메라</label>
         <select id="camera-select" class="form-control">
-          <option value="">기본 카메라 (자동 감지)</option>
+          <option value="">기본 카메라 (자동)</option>
         </select>
       </div>
 
-      <div class="rule-box">
-        <div class="rule-item">
-          <span>🎯</span>
-          <span><strong>고개 기울이기:</strong> 왼쪽(1번) 또는 오른쪽(2번)으로 0.5초 기울이기</span>
-        </div>
-        <div class="rule-item">
-          <span>👥</span>
-          <span><strong>단체 모드:</strong> 카메라에 나온 학생 전원의 답을 동시 집계해 정오답자 수 발표!</span>
-        </div>
-        <div class="rule-item">
-          <span>👤</span>
-          <span><strong>1인 모드:</strong> 여러 명이 화면에 있어도 중앙에 선 도전자만 스마트 타겟팅!</span>
-        </div>
-      </div>
+      <ul class="rules">
+        <li>먼저 고개를 기울여 얼굴 필터를 골라요. 입을 크게 벌리면 시작해요.</li>
+        <li>고개를 기울이면 캐릭터가 그쪽 길로 옮겨 가요.</li>
+        <li>고개를 바로 들면 고른 길을 그대로 달려요.</li>
+        <li>문에 닿기 전까지 답을 바꿀 수 있어요.</li>
+      </ul>
 
-      <button id="start-game-btn" class="btn-primary">카메라 켜고 게임 시작하기 🚀</button>
-      
-      <div>
-        <a href="admin.html" class="btn-secondary" style="display:inline-block; text-decoration:none; margin-top:16px;">
-          ⚙️ 문제 관리 & 설정 (관리자)
-        </a>
-      </div>
+      <button id="start-game-btn" class="btn-primary">카메라 켜고 시작하기</button>
+      <a href="admin.html" class="admin-link">문제 관리 (선생님)</a>
+      <p class="privacy">카메라 영상은 이 기기 안에서만 쓰이고 저장되거나 전송되지 않습니다.</p>
+      <p class="copyright">ⓒ 2026. 창순기획 Co. All rights reserved.</p>
     </div>
   </div>
 
-  <!-- 4. 로딩 오버레이 -->
+  <!-- 3. 준비 화면 -->
   <div id="loading-overlay" class="modal-backdrop hidden">
-    <div class="start-card" style="max-width: 400px;">
-      <div style="font-size: 2.5rem; margin-bottom: 16px; animation: pulse-glow 1s infinite alternate;">⏳</div>
-      <h3 style="font-size: 1.3rem; margin-bottom: 8px;">게임 로딩 중...</h3>
-      <p id="loading-status-text" style="color: var(--text-muted); font-size: 0.95rem;">AI 비전 모델을 불러오고 있습니다.</p>
+    <div class="start-card loading-card">
+      <h3>준비하고 있어요</h3>
+      <p id="loading-status-text" role="status"></p>
     </div>
   </div>
 
-  <!-- 5. 결과 및 랭킹 모달 -->
+  <!-- 4. 결과 화면 -->
   <div id="result-screen" class="modal-backdrop hidden">
     <div class="result-card">
-      <h2 id="result-main-title" style="font-size: 2rem; font-weight: 900; margin-bottom: 8px;">🎉 퀴즈 종료!</h2>
-      
+      <h2 id="result-main-title" class="start-title">완주했어요!</h2>
+
       <div class="result-score-box">
-        <div id="final-score-label" style="font-size: 0.85rem; color: var(--text-muted); text-transform: uppercase;">최종 획득 점수</div>
+        <div id="final-score-label">최종 점수</div>
         <div id="final-score-val" class="final-score-text">0</div>
-        
         <div class="stats-grid">
           <div class="stat-item">
             <div id="stat-title-1" class="stat-title">맞힌 문제</div>
             <div id="correct-stat" class="stat-val">0 / 5</div>
           </div>
           <div class="stat-item">
-            <div id="stat-title-2" class="stat-title">최대 콤보</div>
+            <div id="stat-title-2" class="stat-title">최대 연속 정답</div>
             <div id="max-combo-stat" class="stat-val">0</div>
           </div>
           <div class="stat-item">
-            <div id="stat-title-3" class="stat-title">평균 정답률</div>
+            <div id="stat-title-3" class="stat-title">정답률</div>
             <div id="accuracy-stat" class="stat-val">0%</div>
           </div>
         </div>
+        <p id="retry-line" class="retry-line hidden"></p>
       </div>
 
-      <!-- 개인 모드일 때만 랭킹 폼 표시 -->
+      <!-- 1인 모드에서만 보이는 순위 -->
       <div id="individual-ranking-section">
-        <div style="display:flex; gap: 8px; margin-bottom: 16px;">
-          <input type="text" id="player-name-input" class="form-control" placeholder="도전자 이름 / 학번" maxlength="10">
-          <button id="submit-ranking-btn" class="btn-primary" style="width: auto; padding: 10px 20px; font-size: 1rem; flex-shrink: 0;">기록 저장</button>
+        <div class="rank-form">
+          <input type="text" id="player-name-input" class="form-control" placeholder="별명 또는 번호" aria-label="별명 또는 번호" maxlength="10">
+          <button id="submit-ranking-btn" class="btn-primary">기록 저장</button>
         </div>
-
         <div class="leaderboard-container">
-          <h4 style="font-size: 1rem; color: var(--accent-yellow); margin-bottom: 10px;">🏆 명예의 전당 Top 10</h4>
-          <ul id="leaderboard-list" class="leaderboard-list">
-            <!-- 동적 렌더링 -->
-          </ul>
+          <h4>명예의 전당 Top 10</h4>
+          <ul id="leaderboard-list" class="leaderboard-list"></ul>
         </div>
       </div>
 
-      <button id="restart-game-btn" class="btn-primary" style="margin-top: 10px;">다시 도전하기 🔄</button>
+      <div class="result-actions">
+        <button id="restart-game-btn" class="btn-primary">다시 달리기</button>
+        <button type="button" id="home-btn" class="btn-secondary">처음 화면</button>
+      </div>
     </div>
   </div>
 
-  <!-- JS 모듈 로드 순서 -->
   <script src="js/audio.js"></script>
   <script src="js/api.js"></script>
+  <script src="js/faceFilters.js"></script>
   <script src="js/motionDetector.js"></script>
+  <script src="js/character.js"></script>
+  <script src="js/runnerScene.js"></script>
   <script src="js/ranking.js"></script>
   <script src="js/main.js"></script>
 </body>

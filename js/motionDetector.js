@@ -1,762 +1,538 @@
 /**
- * 모션 인식 전담 모듈 (motionDetector.js)
- * MediaPipe Tasks-Vision FaceLandmarker / HandLandmarker를 활용한
- * 전자칠판 고감도 다중 얼굴 인식, 중앙 최우선 도전자 타겟팅, 학급 단체 동시 집계 엔진입니다.
+ * 고개 인식 모듈 (motionDetector.js)
+ *
+ * 하는 일: 카메라 장면을 분석 작업자(visionWorker.js)에 보내고, 돌아온 얼굴들을 사람별로 이어서
+ *          "고개를 어느 쪽으로 얼마나 기울였는가"를 연속값으로 알려 준다.
+ * 정답 판정이나 게임 진행은 모른다. 게임(main.js)이 매 프레임 getSteer() / getVotes()로 읽어 간다.
+ *
+ * 각도 부호: 화면(거울 모드)에서 오른쪽으로 기울이면 +, 왼쪽으로 기울이면 -, 똑바로 들면 0.
  */
 
+const MOTION_CONFIG = {
+  // latest 대신 버전을 고정한다. 라이브러리가 바뀌어 수업 중에 갑자기 멈추는 일을 막는다.
+  SDK_BASE: "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0",
+  FACE_MODEL: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+  DETECT_MODEL: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
+  MAX_PEOPLE: 30,      // 단체 모드에서 세는 최대 인원
+
+  TILT_ON_DEG: 8,      // 이 각도를 넘으면 기울인 것으로 본다
+  TILT_OFF_DEG: 5,     // 이 각도 아래로 돌아오면 똑바로 든 것으로 본다 (경계에서 떨리지 않게 ON과 차이를 둔다)
+  TILT_FULL_DEG: 20,   // 이 각도에서 최고 속도
+  MIN_STEER: 0.4,      // 살짝만 기울여도 나는 최소 속도 (0~1)
+
+  VOTE_DEG: 10,        // 단체 모드: 투표로 인정하는 각도
+  VOTE_HOLD_MS: 250,   // 단체 모드: 이만큼 유지해야 투표로 인정
+  CARRY_OVER_MS: 1000, // 새 문제 직후, 앞 문제에서 기울인 고개를 새 답으로 읽지 않는 시간
+
+  LOOK_REPEAT_MS: 900, // 꾸미기: 계속 기울이고 있으면 이 간격으로 다음 필터로 넘어간다
+  MOUTH_OPEN: 0.13,    // 입을 벌린 것으로 보는 정도(입술 사이 / 얼굴 높이)
+  FRAME_WIDTH: 960,    // 1인 모드에서 분석하고 화면에 보여 줄 장면의 너비
+
+  MAX_BASELINE_DEG: 12,  // 연습에서 잡는 '바른 자세' 보정의 한계
+  TRACK_KEEP_MS: { INDIVIDUAL: 700, GROUP: 2500 },  // 얼굴을 놓쳐도 같은 사람으로 기다려 주는 시간
+};
+
+/** One Euro 필터: 가만히 있을 때는 떨림을 없애고, 빠르게 움직일 때는 지연 없이 따라간다. */
+class OneEuroFilter {
+  constructor(minCutoff = 1.4, beta = 0.05) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.x = null;
+    this.dx = 0;
+    this.t = 0;
+  }
+
+  static alpha(cutoff, dt) {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / dt);
+  }
+
+  next(value, tMs) {
+    if (this.x === null) {
+      this.x = value;
+      this.t = tMs;
+      return value;
+    }
+    const dt = Math.max(0.001, (tMs - this.t) / 1000);
+    this.t = tMs;
+    const rawDx = (value - this.x) / dt;
+    this.dx += OneEuroFilter.alpha(1, dt) * (rawDx - this.dx);
+    this.x += OneEuroFilter.alpha(this.minCutoff + this.beta * Math.abs(this.dx), dt) * (value - this.x);
+    return this.x;
+  }
+}
+
 class MotionDetector {
-  constructor(options = {}) {
-    this.videoElement = options.videoElement || null;
-    this.canvasElement = options.canvasElement || null;
-    this.mode = options.mode || "HEAD_TILT"; // "HEAD_TILT" | "FINGER_COUNT"
-    this.playMode = options.playMode || "INDIVIDUAL"; // "INDIVIDUAL" (1인 중앙) | "GROUP" (단체)
+  constructor({ videoElement, canvasElement }) {
+    this.video = videoElement;
+    this.canvas = canvasElement;
+    this.playMode = "INDIVIDUAL"; // "INDIVIDUAL" | "GROUP"
 
-    // 콜백 함수들
-    this.onSelectionProgress = options.onSelectionProgress || (() => {}); // (optionIndex, progress: 0~1)
-    this.onSelectionConfirm = options.onSelectionConfirm || (() => {});   // (optionIndex: 1, 2, 3, 4)
-    this.onStatusChange = options.onStatusChange || (() => {});         // (statusMessage, isReady)
-    this.onGroupVoteUpdate = options.onGroupVoteUpdate || (() => {});   // (groupVoteData)
-
-    // 내부 상태
-    this.faceLandmarker = null;
-    this.handLandmarker = null;
-    this.isRunning = false;
-    this.isAiReady = false;
+    this.worker = null;
+    this.workerReady = false;
+    this.workerBusy = false;  // 앞 장면 분석이 끝나야 다음 장면을 보낸다
+    this.modelPromise = null;
     this.stream = null;
-    this.currentDeviceId = null;
-
-    // 모션 판정 파라미터
-    this.TILT_THRESHOLD_DEG = 11; // 고개 기울임 임계 각도 (도) - 전자칠판 원거리 감지 고려해 완화
-    this.HOLD_DURATION_MS = 500;  // 선택 확정을 위한 유지 시간 (ms)
-
-    this.currentCandidate = null; // 현재 선택 중인 옵션 인덱스 (1, 2, 3, 4)
-    this.candidateStartTime = 0;  // 선택 유지 시작 시각
-    this.lastAngle = 0;
-    this.isConfirmed = false;     // 현재 문제에서 이미 확정되었는지 여부
-
-    // 단체 모드 정오답 공개 상태
-    this.isResultRevealed = false;
-    this.currentCorrectAnswer = null;
-
-    this.animationFrameId = null;
+    this.deviceId = null;
+    this.loopStarted = false;
     this.lastVideoTime = -1;
+
+    this.tracks = [];       // 지금 화면에 있는 사람들
+    this.nextTrackId = 1;
+    this.primaryId = null;  // 1인 모드의 도전자
+    this.calibrating = false;
+    this.reveal = null;     // 단체 모드 정답 공개: 정답 번호 또는 null
+    this.ignoreUntil = 0;
+    this.lastResultAt = 0;  // 마지막 분석 결과가 온 시각. 얼굴을 놓쳤는지는 이 시각과 비교한다(느린 기기에서도 맞게)
+
+    this.decorating = false; // 꾸미기 단계: 고개를 기울이면 필터가 바뀐다
+    this.soloLook = 0;       // 1인 모드의 필터. 얼굴을 잠깐 놓쳐도 남는다
+    this.bigView = false;    // 카메라를 크게 보여 주는 중
+    this.frame = null;       // 1인 모드: 방금 분석한 장면
+    this.sprite = document.createElement("canvas"); // 1인 모드: 캐릭터에 붙일 꾸민 얼굴
+    this.sprite.width = 360;
+    this.sprite.height = 480;
+    this.hasSprite = false;
   }
 
-  /**
-   * 1단계: 카메라 우선 실행 -> 2단계: 백그라운드 AI 모델 로딩
-   */
-  async init(preferredDeviceId = null) {
-    try {
-      this.onStatusChange("카메라를 켜는 중입니다...", false);
+  /* ---------- 준비 ---------- */
 
-      // 1. 카메라 스트림 시작 (다단계 폴백 전략으로 전자칠판/스마트폰 100% 연결)
-      await this._startCamera(preferredDeviceId);
-      this.isRunning = true;
-      this.onStatusChange("카메라 연결 성공! AI 인식 엔진을 불러옵니다...", false);
-
-      // 2. 백그라운드에서 AI 비전 모델 로드
-      this._loadAiModels().then((success) => {
-        if (success) {
-          this.isAiReady = true;
-          const readyMsg = this.playMode === "GROUP"
-            ? "우리 반 단체 모션 인식이 준비되었습니다! (여러 명 동시 참여)"
-            : "모션 인식이 준비되었습니다! 화면 중앙에서 고개를 기울여보세요.";
-          this.onStatusChange(readyMsg, true);
-        } else {
-          this.onStatusChange("모션 인식 모델 연결 실패 (마우스/키보드로 플레이 가능)", false);
-        }
-      }).catch(err => {
-        console.warn("[MotionDetector] AI 모델 로드 경고:", err);
-        this.onStatusChange("모션 인식 모델 로드 지연 (마우스/키보드로 플레이 가능)", false);
+  /** AI 모델을 미리 받아 둔다. 여러 번 불러도 한 번만 실행한다. 실패하면 다음 호출에서 다시 시도한다. */
+  preload() {
+    if (!this.modelPromise) {
+      this.modelPromise = this._loadModel().catch((err) => {
+        this.modelPromise = null;
+        throw err;
       });
-
-      // 3. 루프 시작
-      this._predictLoop();
-      return true;
-    } catch (err) {
-      console.error("[MotionDetector] 카메라 실행 실패:", err);
-      this.onStatusChange("카메라 접근 불가 (마우스/키보드로 플레이 가능)", false);
-      return false;
     }
+    return this.modelPromise;
   }
 
-  /**
-   * 사용 가능한 카메라 디바이스 목록 반환
-   */
-  async getCameras() {
-    try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
-        return [];
-      }
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      return devices.filter(d => d.kind === "videoinput");
-    } catch (e) {
-      console.warn("카메라 장치 목록 조회 실패:", e);
-      return [];
-    }
+  _loadModel() {
+    return new Promise((resolve, reject) => {
+      const worker = new Worker("js/visionWorker.js");
+      const fail = (message) => {
+        worker.terminate();
+        this.worker = null;
+        this.workerReady = false;
+        this.workerBusy = false;
+        reject(new Error(message));
+      };
+      worker.onerror = (e) => fail(e.message || "얼굴 분석 작업자를 시작하지 못했습니다.");
+      worker.onmessage = ({ data }) => {
+        if (data.type === "ready") {
+          this.workerReady = true;
+          resolve();
+        } else if (data.type === "error") {
+          fail(data.message);
+        } else if (data.type === "faces") {
+          this.workerBusy = false;
+          this._updateTracks(data.faces, performance.now());
+          if (data.bitmap) {
+            if (this.frame) this.frame.close();
+            this.frame = data.bitmap;
+          }
+          if (this.playMode === "INDIVIDUAL") {
+            this._renderSprite();
+            this._draw();
+          }
+        }
+      };
+      this.worker = worker;
+      const { SDK_BASE, FACE_MODEL, DETECT_MODEL, MAX_PEOPLE } = MOTION_CONFIG;
+      worker.postMessage({ type: "init", config: { SDK_BASE, FACE_MODEL, DETECT_MODEL, MAX_PEOPLE } });
+      worker.postMessage({ type: "mode", playMode: this.playMode });
+    });
   }
 
-  /**
-   * 카메라 장치 변경 (전자칠판 내장/외장 카메라 스위칭)
-   */
-  async switchCamera(deviceId) {
-    this.currentDeviceId = deviceId;
-    if (this.stream) {
-      this.stream.getTracks().forEach(t => t.stop());
-    }
-    await this._startCamera(deviceId);
+  setPlayMode(playMode) {
+    this.playMode = playMode;
+    this.tracks = [];
+    this.primaryId = null;
+    this.reveal = null;
+    this.hasSprite = false;
+    if (this.frame) this.frame.close();
+    this.frame = null;
+    if (this.worker) this.worker.postMessage({ type: "mode", playMode });
   }
 
-  /**
-   * 웹캠 스트림 획득 (전자칠판 및 모바일 전방위 호환 다단계 폴백)
-   */
-  async _startCamera(deviceId = null) {
+  /** 카메라를 켠다. 이미 같은 카메라가 켜져 있으면 그대로 쓴다. */
+  async startCamera(deviceId = "") {
+    if (this.stream && this.stream.active && this.deviceId === deviceId && this.cameraMode === this.playMode) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error("브라우저가 웹캠 접근을 지원하지 않습니다.");
+      throw new Error("이 브라우저는 카메라를 지원하지 않습니다.");
     }
+    if (this.stream) this.stream.getTracks().forEach((t) => t.stop());
 
+    const pick = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "user" };
+    // 단체 모드는 멀리 있는 얼굴 때문에 고해상도를 먼저 시도한다.
     const attempts = [
-      // 1차 시도: 고화질 1080p (원거리 학생 얼굴 또렷하게 인식)
-      {
-        video: deviceId 
-          ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-          : { width: { ideal: 1920, min: 1280 }, height: { ideal: 1080, min: 720 }, facingMode: "user" }
-      },
-      // 2차 시도: 표준 720p (호환성 최적)
-      {
-        video: deviceId
-          ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-          : { width: { ideal: 1280 }, height: { ideal: 720 } }
-      },
-      // 3차 시도: 최소 제약조건 (전자칠판 특수 웹캠 대응)
-      {
-        video: deviceId ? { deviceId: { exact: deviceId } } : true
-      }
+      ...(this.playMode === "GROUP" ? [{ ...pick, width: { ideal: 1920 }, height: { ideal: 1080 } }] : []),
+      { ...pick, width: { ideal: 1280 }, height: { ideal: 720 } },
+      deviceId ? pick : true
     ];
 
     let stream = null;
     let lastErr = null;
-
-    for (const constraint of attempts) {
+    for (const video of attempts) {
       try {
-        constraint.audio = false;
-        stream = await navigator.mediaDevices.getUserMedia(constraint);
-        if (stream) break;
+        stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+        break;
       } catch (err) {
         lastErr = err;
-        console.warn("[MotionDetector] 카메라 제약조건 시도 실패, 다음 단계 폴백:", constraint, err);
+        if (err.name === "NotAllowedError") break; // 권한 거부는 다시 물어도 같다
       }
     }
-
-    if (!stream) {
-      throw lastErr || new Error("카메라 스트림을 획득할 수 없습니다.");
-    }
+    if (!stream) throw lastErr || new Error("카메라를 열 수 없습니다.");
 
     this.stream = stream;
-
-    if (this.videoElement) {
-      this.videoElement.srcObject = this.stream;
-      this.videoElement.setAttribute("playsinline", "true");
-      this.videoElement.setAttribute("autoplay", "true");
-      this.videoElement.muted = true;
-
-      // 비디오 준비 대기 (타임아웃 2.5초)
-      await new Promise((resolve) => {
-        if (this.videoElement.readyState >= 2) {
-          resolve();
-        } else {
-          const onLoaded = () => {
-            this.videoElement.removeEventListener("loadeddata", onLoaded);
-            this.videoElement.removeEventListener("loadedmetadata", onLoaded);
-            resolve();
-          };
-          this.videoElement.addEventListener("loadeddata", onLoaded);
-          this.videoElement.addEventListener("loadedmetadata", onLoaded);
-          setTimeout(resolve, 2500);
-        }
-      });
-
-      try {
-        await this.videoElement.play();
-      } catch (playErr) {
-        console.warn("[MotionDetector] video.play() 자동재생 차단 예외 처리:", playErr);
-      }
-    }
-  }
-
-  /**
-   * MediaPipe Tasks-Vision 모델 로드 (GPU 실패 시 CPU 안전 폴백)
-   */
-  async _loadAiModels() {
-    let retries = 0;
-    while ((!window.FilesetResolver || !window.FaceLandmarker) && retries < 25) {
-      await new Promise(r => setTimeout(r, 400));
-      retries++;
-    }
-
-    if (!window.FilesetResolver || !window.FaceLandmarker) {
-      throw new Error("MediaPipe SDK 라이브러리를 불러올 수 없습니다.");
-    }
-
-    const vision = await window.FilesetResolver.forVisionTasks(
-      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
-    );
-
-    // 1. FaceLandmarker 생성 (전자칠판 고감도 & 다인원 15명 검출)
-    const faceModelUrl = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
-    
-    // GPU 우선 시도 -> 실패 시 CPU 폴백
+    this.deviceId = deviceId;
+    this.cameraMode = this.playMode;
+    this.lastVideoTime = -1;
+    this.video.muted = true;
+    this.video.srcObject = stream;
     try {
-      this.faceLandmarker = await window.FaceLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: faceModelUrl,
-          delegate: "GPU"
-        },
-        outputFaceBlendshapes: false,
-        runningMode: "VIDEO",
-        numFaces: 15, // 단체 모드 및 교실 다인원 인식
-        minFaceDetectionConfidence: 0.25, // 원거리/작은 얼굴 강제 인식
-        minFacePresenceConfidence: 0.25,
-        minTrackingConfidence: 0.25
-      });
-    } catch (gpuErr) {
-      console.warn("[MotionDetector] GPU delegate 실패, CPU 모드로 폴백 생성:", gpuErr);
-      this.faceLandmarker = await window.FaceLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: faceModelUrl,
-          delegate: "CPU"
-        },
-        outputFaceBlendshapes: false,
-        runningMode: "VIDEO",
-        numFaces: 15,
-        minFaceDetectionConfidence: 0.25,
-        minFacePresenceConfidence: 0.25,
-        minTrackingConfidence: 0.25
-      });
+      await this.video.play();
+    } catch (err) {
+      console.warn("[MotionDetector] 영상 자동 재생 실패:", err);
     }
-
-    // 2. HandLandmarker 생성 (손가락 모드)
-    if (window.HandLandmarker) {
-      try {
-        this.handLandmarker = await window.HandLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-            delegate: "GPU"
-          },
-          runningMode: "VIDEO",
-          numHands: 1
-        });
-      } catch (handGpuErr) {
-        try {
-          this.handLandmarker = await window.HandLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-              delegate: "CPU"
-            },
-            runningMode: "VIDEO",
-            numHands: 1
-          });
-        } catch (handErr) {
-          console.warn("[MotionDetector] HandLandmarker 로드 실패 (고개 기울임 모드는 정상 작동):", handErr);
-        }
-      }
-    }
-
-    return true;
+    this._startLoop();
   }
 
-  setMode(mode) {
-    this.mode = mode;
-    this.resetSelection();
+  /* ---------- 게임이 읽어 가는 값 ---------- */
+
+  /** 얼굴이 보이는가 */
+  hasFace() {
+    if (this.playMode === "GROUP") return this.tracks.length > 0;
+    const p = this._primary();
+    return !!p && this.lastResultAt - p.seenAt < 500;
   }
 
-  setPlayMode(playMode) {
-    this.playMode = playMode; // "INDIVIDUAL" | "GROUP"
-    this.resetSelection();
-    this.setQuestionResultMode({ isRevealed: false, correctAnswer: null });
+  /** 1인 모드 조종값: -1(왼쪽 최고 속도) ~ 0(똑바로) ~ +1(오른쪽 최고 속도) */
+  getSteer() {
+    const p = this._primary();
+    return p && this.lastResultAt - p.seenAt < 250 ? p.steer : 0;
   }
 
-  setQuestionResultMode({ isRevealed, correctAnswer }) {
-    this.isResultRevealed = isRevealed;
-    this.currentCorrectAnswer = correctAnswer;
+  /** 1인 모드의 현재 각도(도). 캐릭터가 고개를 따라 기우는 데 쓴다. */
+  getTilt() {
+    const p = this._primary();
+    return p ? p.tilt : 0;
   }
 
-  resetSelection() {
-    this.currentCandidate = null;
-    this.confirmedCandidate = null;
-    this.candidateStartTime = 0;
-    this.isConfirmed = false;
-    this.onSelectionProgress(0, 0);
+  /** 단체 모드 집계 { left, right, waiting, total } */
+  getVotes() {
+    const left = this.tracks.filter((t) => t.vote === 1).length;
+    const right = this.tracks.filter((t) => t.vote === 2).length;
+    const total = this.tracks.length;
+    return { left, right, waiting: total - left - right, total };
   }
 
-  /**
-   * 실시간 비디오 프레임 루프
-   */
-  _predictLoop() {
-    if (!this.isRunning) return;
-
-    if (this.videoElement && this.videoElement.readyState >= 2) {
-      // 캔버스 크기 비디오와 동기화
-      if (this.canvasElement && this.videoElement.videoWidth > 0) {
-        if (this.canvasElement.width !== this.videoElement.videoWidth || 
-            this.canvasElement.height !== this.videoElement.videoHeight) {
-          this.canvasElement.width = this.videoElement.videoWidth;
-          this.canvasElement.height = this.videoElement.videoHeight;
-        }
-      }
-
-      let candidate = null;
-
-      // AI 모델이 준비되었을 때만 추론 실행
-      if (this.isAiReady && this.videoElement.currentTime !== this.lastVideoTime) {
-        this.lastVideoTime = this.videoElement.currentTime;
-        const startTimeMs = performance.now();
-
-        try {
-          if (this.mode === "HEAD_TILT" && this.faceLandmarker) {
-            candidate = this._processFaces(startTimeMs);
-          } else if (this.mode === "FINGER_COUNT" && this.handLandmarker) {
-            candidate = this._detectFingerCount(startTimeMs);
-          } else if (this.faceLandmarker) {
-            candidate = this._processFaces(startTimeMs);
-          }
-        } catch (e) {
-          // 비디오 프레임 동기화 일시 오류 무시
-        }
-      }
-
-      // 개인 모드일 때만 단독 선택 확정 상태 업데이트
-      if (this.playMode === "INDIVIDUAL") {
-        this._updateSelectionState(candidate);
-      }
-    }
-
-    this.animationFrameId = requestAnimationFrame(() => this._predictLoop());
-  }
-
-  /**
-   * 얼굴 감지 및 모드별 처리 (개인 모드: 중앙 최우선 / 단체 모드: 다인원 집계)
-   */
-  _processFaces(timestamp) {
-    const results = this.faceLandmarker.detectForVideo(this.videoElement, timestamp);
-    this._clearCanvas();
-
-    if (!results || !results.faceLandmarks || results.faceLandmarks.length === 0) {
-      if (this.playMode === "GROUP") {
-        this.onGroupVoteUpdate({ option1Count: 0, option2Count: 0, neutralCount: 0, totalCount: 0, faces: [] });
-      }
-      return null;
-    }
-
-    const allFaces = results.faceLandmarks;
-
-    if (this.playMode === "GROUP") {
-      // [2번 요구사항] 단체 모드: 모든 얼굴 분석 및 집계
-      return this._handleGroupMode(allFaces);
-    } else {
-      // [1번 요구사항] 개인 모드: 중앙에 가장 크고 중심에 위치한 얼굴만 단독 인식
-      return this._handleIndividualMode(allFaces);
-    }
-  }
-
-  /**
-   * [1번 요구사항] 개인 모드: 중앙 최우선 도전자 타겟팅 알고리즘
-   */
-  _handleIndividualMode(allFaces) {
-    const scoredFaces = allFaces.map((landmarks, index) => {
-      const box = this._getFaceBoundingBox(landmarks);
-      const centerX = (box.minX + box.maxX) / 2;
-      const centerY = (box.minY + box.maxY) / 2;
-      const area = (box.maxX - box.minX) * (box.maxY - box.minY);
-
-      // 화면 중심(0.5, 0.5)으로부터의 거리
-      const distFromCenter = Math.hypot(centerX - 0.5, centerY - 0.5);
-
-      // 점수 공식: 중심에 가까울수록, 크기가 클수록 압도적으로 높은 점수
-      const score = area / (distFromCenter + 0.16);
-
-      return { index, landmarks, box, score, centerX, centerY, area };
+  /** 새 문제: 지난 투표를 지우고, 아직 기울어 있는 고개는 바로 들 때까지(최대 CARRY_OVER_MS) 무시한다. */
+  resetVotes() {
+    this.reveal = null;
+    this.ignoreUntil = performance.now() + MOTION_CONFIG.CARRY_OVER_MS;
+    this.tracks.forEach((t) => {
+      t.stale = t.side !== 0;
+      t.vote = 0;
+      t.voteSince = 0;
+      t.voteSide = 0;
     });
-
-    // 최고 점수(중앙 & 최대 크기) 얼굴 선정
-    scoredFaces.sort((a, b) => b.score - a.score);
-    const primary = scoredFaces[0];
-
-    // 주변 다른 얼굴들 연한 보조 표시 렌더링
-    for (let i = 1; i < scoredFaces.length; i++) {
-      this._drawSecondaryFaceGuide(scoredFaces[i].box);
-    }
-
-    // 주인공 얼굴의 Roll 각도 계산
-    const leftEye = primary.landmarks[263];
-    const rightEye = primary.landmarks[33];
-    const dx = rightEye.x - leftEye.x;
-    const dy = rightEye.y - leftEye.y;
-    const angleDeg = Math.atan2(dy, dx) * (180 / Math.PI);
-    this.lastAngle = angleDeg;
-
-    // 주인공 타겟 링 및 가이드 그리기
-    this._drawPrimaryTargetGuide(primary.box, leftEye, rightEye, angleDeg);
-
-    if (angleDeg > this.TILT_THRESHOLD_DEG) {
-      return 2; // 오른쪽 기울임 -> 2번
-    } else if (angleDeg < -this.TILT_THRESHOLD_DEG) {
-      return 1; // 왼쪽 기울임 -> 1번
-    }
-    return null;
   }
 
-  /**
-   * [2번 요구사항] 단체 모드: 전원 얼굴 감지 & 실시간 1번/2번/대기 집계 및 캔버스 피드백
-   */
-  _handleGroupMode(allFaces) {
-    let opt1 = 0;
-    let opt2 = 0;
-    let neutral = 0;
+  /** 꾸미기 시작 / 끝 */
+  setDecorating(on) {
+    this.decorating = on;
+  }
 
-    const groupDetails = allFaces.map((landmarks, idx) => {
-      const box = this._getFaceBoundingBox(landmarks);
-      const leftEye = landmarks[263];
-      const rightEye = landmarks[33];
+  /** 필터를 직접 고른다. 단체 모드에서는 모두에게 씌운다. */
+  setLook(index) {
+    this.soloLook = index;
+    this.tracks.forEach((t) => (t.look = index));
+  }
 
-      const dx = rightEye.x - leftEye.x;
-      const dy = rightEye.y - leftEye.y;
-      const angleDeg = Math.atan2(dy, dx) * (180 / Math.PI);
+  /** 입을 벌린 사람의 비율 0~1. 필터를 바꾸느라 기울인 사람은 세지 않는다. */
+  mouthOpenRatio() {
+    const list = this.playMode === "GROUP" ? this.tracks : [this._primary()].filter(Boolean);
+    return list.length ? list.filter((t) => t.open && !t.side).length / list.length : 0;
+  }
 
-      let vote = 0; // 0: 대기, 1: 1번, 2: 2번
-      if (angleDeg > this.TILT_THRESHOLD_DEG) {
-        vote = 2;
-        opt2++;
-      } else if (angleDeg < -this.TILT_THRESHOLD_DEG) {
-        vote = 1;
-        opt1++;
-      } else {
-        neutral++;
+  /** 단체 모드: 얼굴 위에 정답/오답 표시 */
+  revealAnswer(answer) {
+    this.reveal = answer;
+  }
+
+  /** 바른 자세 재기 시작 / 끝. 카메라가 비뚤거나 고개가 원래 기운 학생을 보정한다. */
+  startCalibration() {
+    this.calibrating = true;
+    this.tracks.forEach((t) => (t.samples = []));
+  }
+
+  endCalibration() {
+    this.calibrating = false;
+    const limit = MOTION_CONFIG.MAX_BASELINE_DEG;
+    this.tracks.forEach((t) => {
+      if (t.samples.length >= 3) {
+        const sorted = [...t.samples].sort((a, b) => a - b);
+        const median = sorted[Math.floor(sorted.length / 2)];
+        t.baseline = Math.max(-limit, Math.min(limit, median));
       }
-
-      // 화면에 각 학생별 박스 및 뱃지 그리기
-      this._drawGroupStudentBox(box, vote, idx + 1, angleDeg);
-
-      return { id: idx + 1, box, vote, angleDeg };
+      t.samples = [];
     });
-
-    // 실시간 단체 집계 콜백 전달
-    this.onGroupVoteUpdate({
-      option1Count: opt1,
-      option2Count: opt2,
-      neutralCount: neutral,
-      totalCount: allFaces.length,
-      faces: groupDetails
-    });
-
-    return null;
   }
 
-  /**
-   * 랜드마크로부터 얼굴 Bounding Box 정규화 좌표 계산
-   */
-  _getFaceBoundingBox(landmarks) {
-    let minX = 1, maxX = 0, minY = 1, maxY = 0;
-    // 얼굴 윤곽 및 눈/코 주요 점 기준
-    for (let i = 0; i < landmarks.length; i += 3) {
-      const p = landmarks[i];
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
-    }
-    // 여백 확장 (머리둘레 고려)
-    const paddingX = (maxX - minX) * 0.15;
-    const paddingY = (maxY - minY) * 0.2;
-    return {
-      minX: Math.max(0, minX - paddingX),
-      maxX: Math.min(1, maxX + paddingX),
-      minY: Math.max(0, minY - paddingY),
-      maxY: Math.min(1, maxY + paddingY)
+  /* ---------- 인식 루프 ---------- */
+
+  _startLoop() {
+    if (this.loopStarted) return; // 다시 시작해도 루프는 하나만 돈다
+    this.loopStarted = true;
+    const loop = () => {
+      this._step();
+      // 단체 모드는 사람마다 분석 시점이 달라, 매 화면 부드럽게 이어 그린다.
+      if (this.playMode === "GROUP") this._draw();
+      requestAnimationFrame(loop);
     };
+    requestAnimationFrame(loop);
   }
 
-  /**
-   * 개인 모드 주인공 타겟팅 가이드 렌더링 (황금빛 타겟 링 & 도전자 라벨)
-   */
-  _drawPrimaryTargetGuide(box, leftEye, rightEye, angle) {
-    if (!this.canvasElement) return;
-    const ctx = this.canvasElement.getContext("2d");
-    const w = this.canvasElement.width;
-    const h = this.canvasElement.height;
+  async _step() {
+    if (!this.workerReady || this.workerBusy || this.video.readyState < 2 || !this.video.videoWidth) return;
+    // 카메라는 보통 초당 30장, 화면은 60장이다. 새 장면이 없으면 직전 결과를 그대로 둔다.
+    if (this.video.currentTime === this.lastVideoTime) return;
+    this.lastVideoTime = this.video.currentTime;
 
-    const bx = box.minX * w;
-    const by = box.minY * h;
-    const bw = (box.maxX - box.minX) * w;
-    const bh = (box.maxY - box.minY) * h;
-
-    ctx.save();
-
-    // 1. 눈 가이드선
-    const x1 = leftEye.x * w;
-    const y1 = leftEye.y * h;
-    const x2 = rightEye.x * w;
-    const y2 = rightEye.y * h;
-
-    const isTilted = Math.abs(angle) > this.TILT_THRESHOLD_DEG;
-    ctx.strokeStyle = isTilted ? "#4ade80" : "rgba(255, 215, 0, 0.7)";
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-
-    // 2. 황금빛 타겟 모서리 브라켓 (도전자 락온 효과)
-    ctx.strokeStyle = "#facc15";
-    ctx.lineWidth = 4;
-    const corner = Math.min(24, bw * 0.2);
-
-    // 좌상단
-    ctx.beginPath();
-    ctx.moveTo(bx, by + corner);
-    ctx.lineTo(bx, by);
-    ctx.lineTo(bx + corner, by);
-    ctx.stroke();
-
-    // 우상단
-    ctx.beginPath();
-    ctx.moveTo(bx + bw - corner, by);
-    ctx.lineTo(bx + bw, by);
-    ctx.lineTo(bx + bw, by + corner);
-    ctx.stroke();
-
-    // 좌하단
-    ctx.beginPath();
-    ctx.moveTo(bx, by + bh - corner);
-    ctx.lineTo(bx, by + bh);
-    ctx.lineTo(bx + corner, by + bh);
-    ctx.stroke();
-
-    // 우하단
-    ctx.beginPath();
-    ctx.moveTo(bx + bw - corner, by + bh);
-    ctx.lineTo(bx + bw, by + bh);
-    ctx.lineTo(bx + bw, by + bh - corner);
-    ctx.stroke();
-
-    // 3. 도전자 라벨 뱃지
-    const label = "🎯 도전자 (인식 중)";
-    ctx.font = "bold 18px Pretendard, sans-serif";
-    const textWidth = ctx.measureText(label).width;
-    const badgeX = bx + (bw - textWidth) / 2 - 12;
-    const badgeY = by - 14;
-
-    ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
-    ctx.beginPath();
-    ctx.roundRect(badgeX, badgeY - 22, textWidth + 24, 28, 6);
-    ctx.fill();
-    ctx.strokeStyle = "#facc15";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = "#facc15";
-    ctx.fillText(label, badgeX + 12, badgeY - 3);
-
-    // 4. 기울임 방향 피드백 뱃지
-    if (isTilted) {
-      const choiceText = angle > 0 ? "👉 [2번] 선택 중" : "👈 [1번] 선택 중";
-      const choiceColor = angle > 0 ? "#f43f5e" : "#38bdf8";
-      ctx.fillStyle = choiceColor;
-      ctx.font = "bold 20px Pretendard, sans-serif";
-      ctx.fillText(choiceText, bx + (bw - ctx.measureText(choiceText).width) / 2, by + bh + 26);
+    this.workerBusy = true;
+    try {
+      // 1인 모드는 얼굴이 크게 잡히므로 줄여 보낸다. 단체 모드는 확대해서 봐야 하므로 원본을 보낸다.
+      const width = MOTION_CONFIG.FRAME_WIDTH;
+      const shrink = this.playMode === "INDIVIDUAL" && this.video.videoWidth > width;
+      const bitmap = shrink
+        ? await createImageBitmap(this.video, { resizeWidth: width, resizeHeight: Math.round((width * this.video.videoHeight) / this.video.videoWidth) })
+        : await createImageBitmap(this.video);
+      this.worker.postMessage({ type: "frame", bitmap }, [bitmap]);
+    } catch (err) {
+      this.workerBusy = false; // 이 장면만 건너뛴다
     }
-
-    ctx.restore();
   }
 
-  /**
-   * 개인 모드 주변 인물(비선택 얼굴) 점선 보조 표시
-   */
-  _drawSecondaryFaceGuide(box) {
-    if (!this.canvasElement) return;
-    const ctx = this.canvasElement.getContext("2d");
-    const w = this.canvasElement.width;
-    const h = this.canvasElement.height;
+  /** 이번 장면의 얼굴을 앞 장면의 사람과 잇는다. */
+  _updateTracks(faces, now) {
+    this.lastResultAt = now;
+    const pairs = [];
+    faces.forEach((f, fi) => {
+      this.tracks.forEach((t) => {
+        const dist = Math.hypot(f.cx - t.cx, f.cy - t.cy);
+        if (dist < Math.max(f.w, t.w) * 1.2) pairs.push({ fi, t, dist });
+      });
+    });
+    pairs.sort((a, b) => a.dist - b.dist);
 
-    const bx = box.minX * w;
-    const by = box.minY * h;
-    const bw = (box.maxX - box.minX) * w;
-    const bh = (box.maxY - box.minY) * h;
-
-    ctx.save();
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.4)";
-    ctx.lineWidth = 2;
-    ctx.setLineDash([4, 4]);
-    ctx.strokeRect(bx, by, bw, bh);
-    ctx.restore();
-  }
-
-  /**
-   * 단체 모드 개별 학생 박스 & 투표/정오답 뱃지 렌더링
-   */
-  _drawGroupStudentBox(box, vote, studentId, angle) {
-    if (!this.canvasElement) return;
-    const ctx = this.canvasElement.getContext("2d");
-    const w = this.canvasElement.width;
-    const h = this.canvasElement.height;
-
-    const bx = box.minX * w;
-    const by = box.minY * h;
-    const bw = (box.maxX - box.minX) * w;
-    const bh = (box.maxY - box.minY) * h;
-
-    ctx.save();
-
-    // 정답 공개 모드인지 여부에 따라 색상 및 뱃지 분기
-    let borderColor = "rgba(255, 255, 255, 0.4)";
-    let badgeText = "대기";
-    let badgeBg = "rgba(71, 85, 105, 0.85)";
-
-    if (this.isResultRevealed) {
-      // 정답 발표 상태
-      const isCorrect = (vote === this.currentCorrectAnswer);
-      if (isCorrect) {
-        borderColor = "#22c55e"; // 정답 녹색
-        badgeText = "⭕ 정답!";
-        badgeBg = "rgba(34, 197, 94, 0.9)";
-      } else {
-        borderColor = "#ef4444"; // 오답 적색
-        badgeText = "❌ 오답";
-        badgeBg = "rgba(239, 68, 68, 0.9)";
-      }
-    } else {
-      // 실시간 선택 중 상태
-      if (vote === 1) {
-        borderColor = "#38bdf8"; // 1번 파란색
-        badgeText = "1번 👈";
-        badgeBg = "rgba(14, 165, 233, 0.9)";
-      } else if (vote === 2) {
-        borderColor = "#f43f5e"; // 2번 붉은색
-        badgeText = "👉 2번";
-        badgeBg = "rgba(244, 63, 94, 0.9)";
-      }
-    }
-
-    // 1. 얼굴 테두리 박스
-    ctx.strokeStyle = borderColor;
-    ctx.lineWidth = 3.5;
-    ctx.beginPath();
-    ctx.roundRect(bx, by, bw, bh, 8);
-    ctx.stroke();
-
-    // 2. 머리 위 상태 뱃지
-    ctx.font = "bold 16px Pretendard, sans-serif";
-    const textWidth = ctx.measureText(badgeText).width;
-    const bwPadded = textWidth + 20;
-    const bxCenter = bx + (bw - bwPadded) / 2;
-
-    ctx.fillStyle = badgeBg;
-    ctx.beginPath();
-    ctx.roundRect(bxCenter, by - 26, bwPadded, 24, 6);
-    ctx.fill();
-
-    ctx.fillStyle = "#ffffff";
-    ctx.fillText(badgeText, bxCenter + 10, by - 8);
-
-    ctx.restore();
-  }
-
-  /**
-   * 손가락 개수 계산 (1~4)
-   */
-  _detectFingerCount(timestamp) {
-    const results = this.handLandmarker.detectForVideo(this.videoElement, timestamp);
-    this._clearCanvas();
-
-    if (!results || !results.landmarks || results.landmarks.length === 0) {
-      return null;
-    }
-
-    const hand = results.landmarks[0];
-    let count = 0;
-
-    const fingerTips = [8, 12, 16, 20];
-    const fingerPips = [6, 10, 14, 18];
-
-    fingerTips.forEach((tipIdx, i) => {
-      const pipIdx = fingerPips[i];
-      if (hand[tipIdx].y < hand[pipIdx].y) {
-        count++;
-      }
+    const usedFaces = new Set();
+    const usedTracks = new Set();
+    pairs.forEach(({ fi, t }) => {
+      if (usedFaces.has(fi) || usedTracks.has(t.id)) return;
+      usedFaces.add(fi);
+      usedTracks.add(t.id);
+      this._applyFace(t, faces[fi], now);
     });
 
-    this._drawHandFeedback(hand, count);
+    faces.forEach((f, fi) => {
+      if (usedFaces.has(fi)) return;
+      const t = {
+        id: this.nextTrackId++, filter: new OneEuroFilter(), baseline: 0, samples: [],
+        look: this.playMode === "GROUP" ? this.nextTrackId % (FACE_FILTERS.length - 1) : this.soloLook,
+        nextLookAt: 0, open: false, shown: null, side: 0, steer: 0, vote: 0, voteSide: 0, voteSince: 0
+      };
+      this._applyFace(t, f, now);
+      this.tracks.push(t);
+    });
 
-    if (count >= 1 && count <= 4) {
-      return count;
-    }
-    return null;
+    const keep = MOTION_CONFIG.TRACK_KEEP_MS[this.playMode];
+    this.tracks = this.tracks.filter((t) => now - t.seenAt < keep);
+    if (this.playMode === "INDIVIDUAL") this._choosePrimary();
   }
 
-  /**
-   * 지속 시간 체크 및 선택 반영 로직 (개인 모드 전용)
-   * 고개를 기울여 일정 시간 유지하면 선택되고, 언제든 다른 번호로 변경 가능
-   */
-  _updateSelectionState(candidate) {
+  _applyFace(t, face, now) {
+    Object.assign(t, { cx: face.cx, cy: face.cy, w: face.w, h: face.h, pts: face.pts, seenAt: now });
+    const { lipUp, lipDown, top, chin } = face.pts;
+    t.open = Math.hypot(lipDown.x - lipUp.x, lipDown.y - lipUp.y) > MOTION_CONFIG.MOUTH_OPEN * Math.hypot(chin.x - top.x, chin.y - top.y);
+    const smooth = t.filter.next(face.angle, now);
+    if (this.calibrating) t.samples.push(smooth);
+    t.tilt = smooth - t.baseline;
+
+    const abs = Math.abs(t.tilt);
+    const sign = Math.sign(t.tilt);
+    const { TILT_ON_DEG, TILT_OFF_DEG, TILT_FULL_DEG, MIN_STEER, VOTE_DEG, VOTE_HOLD_MS } = MOTION_CONFIG;
+
+    if (abs > TILT_ON_DEG) t.side = sign;
+    else if (abs < TILT_OFF_DEG || sign !== t.side) t.side = 0;
+    const power = Math.min(1, Math.max(0, (abs - TILT_OFF_DEG) / (TILT_FULL_DEG - TILT_OFF_DEG)));
+    if (t.side === 0 || now > this.ignoreUntil) t.stale = false;
+    t.steer = t.stale ? 0 : t.side * (MIN_STEER + (1 - MIN_STEER) * power);
+
+    // 꾸미기: 오른쪽으로 기울이면 다음 필터, 왼쪽이면 이전 필터
+    if (!t.side) t.nextLookAt = 0;
+    else if (this.decorating && now >= t.nextLookAt) {
+      t.look = (t.look + t.side + FACE_FILTERS.length) % FACE_FILTERS.length;
+      t.nextLookAt = now + MOTION_CONFIG.LOOK_REPEAT_MS;
+      if (this.playMode === "INDIVIDUAL" && t.id === this.primaryId) this.soloLook = t.look;
+    }
+
+    // 단체 투표: 잠깐 유지하면 인정한다. 고개를 바로 들어도 투표는 남고, 반대로 기울이면 바뀐다.
+    const voteSide = !t.stale && abs > VOTE_DEG ? (sign > 0 ? 2 : 1) : 0;
+    if (voteSide !== t.voteSide) {
+      t.voteSide = voteSide;
+      t.voteSince = now;
+    }
+    if (voteSide && this.reveal === null && now - t.voteSince >= VOTE_HOLD_MS) t.vote = voteSide;
+  }
+
+  /** 도전자: 가운데에 있고 큰 얼굴. 한 번 정하면 다른 얼굴이 훨씬 유리할 때만 바꾼다. */
+  _choosePrimary() {
+    const score = (t) => (t.w * t.h) / (Math.hypot(t.cx - 0.5, t.cy - 0.5) + 0.16);
+    const best = this.tracks.reduce((a, b) => (!a || score(b) > score(a) ? b : a), null);
+    const current = this._primary();
+    if (!current || (best && score(best) > score(current) * 2.5)) {
+      this.primaryId = best ? best.id : null;
+    }
+  }
+
+  _primary() {
+    return this.tracks.find((t) => t.id === this.primaryId) || null;
+  }
+
+  /* ---------- 카메라 화면 위 표시 ---------- */
+
+  _draw() {
+    const cw = this.canvas.clientWidth;
+    const ch = this.canvas.clientHeight;
+    if (!cw || !ch) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (this.canvas.width !== Math.round(cw * dpr) || this.canvas.height !== Math.round(ch * dpr)) {
+      this.canvas.width = Math.round(cw * dpr);
+      this.canvas.height = Math.round(ch * dpr);
+    }
+    const ctx = this.canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+
+    // 단체 모드와 꾸미기에서는 가장자리가 잘리지 않게(contain), 작은 화면과 휴대폰 세로 화면에서는 꽉 차게(cover) 보여 준다.
+    const solo = this.playMode === "INDIVIDUAL";
+    const source = solo && this.frame ? this.frame : null;
+    const vw = source ? source.width : this.video.videoWidth;
+    const vh = source ? source.height : this.video.videoHeight;
+    if (!vw) return;
+    const s = solo && (!this.bigView || ch > cw) ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh);
+    // 거울 화면에 맞게 x만 뒤집는다(글자는 뒤집히지 않는다).
+    const px = (x) => cw / 2 - (x - 0.5) * vw * s;
+    const py = (y) => ch / 2 + (y - 0.5) * vh * s;
+
+    if (source) {
+      ctx.save();
+      ctx.translate(cw / 2, ch / 2);
+      ctx.scale(-s, s);
+      ctx.drawImage(source, -vw / 2, -vh / 2);
+      ctx.restore();
+    }
+
     const now = performance.now();
-
-    if (candidate !== null) {
-      if (this.currentCandidate === candidate) {
-        const elapsed = now - this.candidateStartTime;
-        const progress = Math.min(1, elapsed / this.HOLD_DURATION_MS);
-        this.onSelectionProgress(candidate, progress);
-
-        if (progress >= 1 && this.confirmedCandidate !== candidate) {
-          this.confirmedCandidate = candidate;
-          this.onSelectionConfirm(candidate);
-        }
-      } else {
-        this.currentCandidate = candidate;
-        this.candidateStartTime = now;
-        this.onSelectionProgress(candidate, 0.05);
+    this.tracks.forEach((t) => {
+      if (solo && (t.id !== this.primaryId || this.lastResultAt - t.seenAt > 200)) return;
+      const pts = this._mapPoints(this._shownPoints(t, solo), px, py);
+      FaceFilters.draw(ctx, t.look, pts, t.open, now / 1000);
+      if (!solo && !this.decorating) {
+        const r = Math.max(t.w * vw, t.h * vh) * s * 0.62;
+        this._drawVoter(ctx, t, px(t.cx), py(t.cy), r);
       }
+    });
+  }
+
+  /** 그릴 점. 단체 모드는 띄엄띄엄 재므로 새 위치까지 부드럽게 옮긴다. */
+  _shownPoints(t, exact) {
+    if (exact || !t.shown) {
+      t.shown = {};
+      for (const key in t.pts) t.shown[key] = { ...t.pts[key] };
     } else {
-      if (this.currentCandidate !== null) {
-        this.currentCandidate = null;
-        this.candidateStartTime = 0;
-        this.onSelectionProgress(0, 0);
+      for (const key in t.pts) {
+        t.shown[key].x += (t.pts[key].x - t.shown[key].x) * 0.25;
+        t.shown[key].y += (t.pts[key].y - t.shown[key].y) * 0.25;
       }
     }
+    return t.shown;
   }
 
-  _clearCanvas() {
-    if (!this.canvasElement) return;
-    const ctx = this.canvasElement.getContext("2d");
-    ctx.clearRect(0, 0, this.canvasElement.width, this.canvasElement.height);
+  _mapPoints(pts, px, py) {
+    const out = {};
+    for (const key in pts) out[key] = { x: px(pts[key].x), y: py(pts[key].y) };
+    out.mouth = { x: (out.lipUp.x + out.lipDown.x) / 2, y: (out.lipUp.y + out.lipDown.y) / 2 };
+    return out;
   }
 
-  _drawHandFeedback(hand, count) {
-    if (!this.canvasElement) return;
-    const ctx = this.canvasElement.getContext("2d");
-    const w = this.canvasElement.width;
-    const h = this.canvasElement.height;
+  /** 1인 모드: 얼굴만 오려 바로 세우고 필터를 씌운다. 캐릭터 머리로 쓴다. */
+  _renderSprite() {
+    const t = this._primary();
+    if (!t || !this.frame || this.lastResultAt !== t.seenAt) return; // 얼굴을 놓치면 마지막 모습을 남긴다
+    const { width: vw, height: vh } = this.frame;
+    const pts = this._mapPoints(t.pts, (x) => (1 - x) * vw, (y) => y * vh);
+    const f = FaceFilters.frame(pts);
+    if (!f.size) return;
+
+    const { width: W, height: H } = this.sprite;
+    const ctx = this.sprite.getContext("2d");
+    const k = (W * 0.5) / f.size; // 얼굴 너비가 그림의 절반. 나머지는 귀와 모자 자리
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.translate(W / 2, H * 0.58);
+    ctx.scale(k, k);
+    ctx.rotate(-f.angle);
+    ctx.translate(-f.x, -f.y);
 
     ctx.save();
-    ctx.fillStyle = "#38bdf8";
-    hand.forEach(pt => {
-      ctx.beginPath();
-      ctx.arc(pt.x * w, pt.y * h, 5, 0, 2 * Math.PI);
-      ctx.fill();
-    });
-
-    ctx.font = "bold 28px sans-serif";
-    ctx.fillStyle = "#facc15";
-    ctx.fillText(`${count}번 선택 중`, hand[0].x * w, hand[0].y * h - 20);
+    ctx.translate((pts.top.x + pts.chin.x) / 2, (pts.top.y + pts.chin.y) / 2);
+    ctx.rotate(f.angle);
+    const ry = Math.hypot(pts.chin.x - pts.top.x, pts.chin.y - pts.top.y) * 0.68; // 이마 위 머리카락까지
+    ctx.beginPath();
+    ctx.ellipse(0, -ry * 0.2, f.size * 0.57, ry, 0, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.rotate(-f.angle);
+    ctx.translate(-(pts.top.x + pts.chin.x) / 2, -(pts.top.y + pts.chin.y) / 2);
+    ctx.translate(vw, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(this.frame, 0, 0);
     ctx.restore();
+
+    FaceFilters.draw(ctx, t.look, pts, t.open, performance.now() / 1000);
+    this.hasSprite = true;
   }
 
-  destroy() {
-    this.isRunning = false;
-    if (this.animationFrameId) {
-      cancelAnimationFrame(this.animationFrameId);
+  /** 단체 모드: 학생마다 고른 번호 또는 정답 여부 */
+  _drawVoter(ctx, t, x, y, r) {
+    let color = "rgba(255,255,255,.75)";
+    let label = "";
+    if (this.reveal !== null) {
+      if (t.vote) {
+        const ok = t.vote === this.reveal;
+        color = ok ? "#7be495" : "#ff6b5e";
+        label = ok ? "○ 정답" : "✕ 오답";
+      }
+    } else if (t.vote) {
+      color = LANE_COLORS[t.vote - 1];
+      label = `${t.vote}번`;
     }
-    if (this.stream) {
-      this.stream.getTracks().forEach(track => track.stop());
-    }
+    if (!label) return; // 아직 고르지 않은 학생은 필터만 보인다
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.font = "700 15px Pretendard, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const w = ctx.measureText(label).width + 16;
+    const ly = Math.max(13, y - r - 14);
+    ctx.fillStyle = color;
+    ctx.fillRect(x - w / 2, ly - 12, w, 24);
+    ctx.fillStyle = this.reveal !== null ? "#10231d" : "#ffffff";
+    ctx.fillText(label, x, ly + 1);
   }
 }
